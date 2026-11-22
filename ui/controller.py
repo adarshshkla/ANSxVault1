@@ -7,6 +7,7 @@ page talks to the network, the disk layout, or the crypto directly.
 """
 from __future__ import annotations
 
+import json
 import logging
 import os
 import secrets
@@ -18,6 +19,7 @@ from PyQt6.QtCore import QObject, QThread, pyqtSignal
 import activity
 import paths
 import relay_config
+import security_core
 import vault_service
 from security_core import IdentityError, SecurityCore, VaultLedger, public_key_fingerprint
 from relay_client import Cancelled as RelayCancelled, RelayClient, RelayError
@@ -144,11 +146,12 @@ class AppController(QObject):
         job.start()
         return job
 
-    WORK_JOBS = ("protect", "send", "accept", "restore", "open-package", "remove")
+    WORK_JOBS = ("protect", "send", "accept", "restore", "open-package", "remove", "rotate", "revoke")
     WORK_PAGES = {"protect": "vault", "restore": "vault", "send": "send", "accept": "inbox", "open-package": "inbox",
-                  "remove": "vault"}
+                  "remove": "vault", "rotate": "settings", "revoke": "settings"}
     WORK_START = {"protect": "Protecting…", "restore": "Restoring…", "send": "Sending…", "accept": "Receiving…",
-                  "open-package": "Opening a package…", "remove": "Deleting from cloud storage…"}
+                  "open-package": "Opening a package…", "remove": "Deleting from cloud storage…",
+                  "rotate": "Rotating encryption keys…", "revoke": "Revoking account on relay…"}
 
     def busy(self) -> bool:
         """Is work someone would lose still running (protecting, sending, receiving, restoring)? Background lookups
@@ -185,8 +188,6 @@ class AppController(QObject):
                 bridge = nfc_serial.get_shared_bridge()
                 if not bridge.is_connected():
                     raise IdentityError("No card reader found. Plug it in (or choose the passphrase option).")
-                # Read before writing: if this card already opens an identity here, overwriting it would lock that
-                # identity out for good. A card that cannot be read cannot be written either, so this is no extra hurdle.
                 try:
                     current = bridge.read_payload_from_tag(timeout=45, cancelled=cancelled)
                 except nfc_serial.ReaderError as exc:
@@ -205,7 +206,7 @@ class AppController(QObject):
                 progress("Writing your card… keep it on the reader", 30)
                 secret = new_card_secret()
                 try:
-                    written = bridge.write_payload_to_tag(secret, timeout=45, same_card=True)   # the card just checked
+                    written = bridge.write_payload_to_tag(secret, timeout=45, same_card=True)
                 except nfc_serial.ReaderError as exc:
                     raise IdentityError(str(exc)) from exc
                 if not written:
@@ -236,7 +237,6 @@ class AppController(QObject):
             if not SecurityCore.verify_login(name, secret):
                 raise IdentityError("That card or passphrase does not unlock this identity.")
             if SecurityCore.auth_mode(name) == "nfc" and getattr(bridge, "last_key", None) == "D":
-                # A card from before per-card keys: lock it now that we know it is really this person's card.
                 progress("Protecting your card… keep it on the reader", 85)
                 try:
                     if bridge.lock_card(secret):
@@ -262,6 +262,7 @@ class AppController(QObject):
         SecurityCore.lock()
         self.operator = None
         self.inbox, self.outbox = [], []
+        self._send_resume.clear()
         self._set_relay_state("idle", "")
         if name:
             activity.add("security", "Locked", operator=name)
@@ -282,6 +283,200 @@ class AppController(QObject):
         except Exception:
             return ""
 
+    def my_delivery_token(self) -> str:
+        return SecurityCore.get_delivery_token(self.operator) if self.operator else ""
+
+    # ── key rotation, emergency revocation & sealed sender token management ──
+    def make_rotate_keys_job(self, passphrase: str = "") -> Job:
+        """
+        Rotate RSA-4096 + ML-KEM-768 + ML-DSA-65 keys transactionally:
+          1. Verify current credential (passphrase or NFC tap) & generate fresh keypairs.
+          2. If this identity is registered on the relay, submit the triple-PoP rotation
+             (rolling back the local identity file if the relay rejects/drops the request).
+          3. Re-seal every local vault entry owned by this operator to the new keys.
+        """
+        name = self.operator
+        if not name:
+            raise IdentityError("Unlock your identity before rotating keys.")
+        old_ident = dict(self.identity())
+        old_pub_fp = public_key_fingerprint(old_ident["public_key"])
+        relay_was_online = (self.relay_state == "online")
+
+        def work(progress: ProgressFn, cancelled: Callable[[], bool]) -> dict:
+            secret = passphrase
+            if SecurityCore.auth_mode(name) == "nfc":
+                progress("Hold your card on the reader to confirm key rotation…", 10)
+                import nfc_serial
+                bridge = nfc_serial.get_shared_bridge()
+                if not bridge.is_connected():
+                    raise IdentityError("No card reader found. Plug it in and try again.")
+                try:
+                    secret = bridge.read_payload_from_tag(timeout=30, cancelled=cancelled) or ""
+                except nfc_serial.ReaderError as exc:
+                    raise IdentityError(str(exc)) from exc
+                if cancelled():
+                    raise vault_service.Cancelled("Cancelled.")
+                if not secret:
+                    raise IdentityError("No card detected. Hold it flat on the reader.")
+
+            id_path = os.path.join(security_core.IDENTITY_DIR, f"{name}.json")
+            dtok_path = SecurityCore._delivery_token_path(name)
+            pk_path = SecurityCore._prekeys_path(name)
+            with open(id_path, "rb") as f:
+                old_id_bytes = f.read()
+            old_dtok_bytes = open(dtok_path, "rb").read() if os.path.exists(dtok_path) else None
+            old_pk_bytes = open(pk_path, "rb").read() if os.path.exists(pk_path) else None
+
+            progress("Generating new RSA-4096, ML-KEM-768 and ML-DSA-65 keys…", 25)
+            old_priv, new_ident = SecurityCore.rotate_identity_keys(name, secret)
+
+            def _rollback() -> None:
+                for p, raw in ((id_path, old_id_bytes), (dtok_path, old_dtok_bytes), (pk_path, old_pk_bytes)):
+                    if raw is None:
+                        continue
+                    tmp = p + ".rb"
+                    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+                    with os.fdopen(fd, "wb") as rf:
+                        rf.write(raw)
+                    os.replace(tmp, p)
+                SecurityCore.lock(name)
+                SecurityCore.verify_login(name, secret)
+
+            progress("Publishing key rotation to relay Key Transparency log…", 55)
+            relay_url = relay_config.get_relay_url()
+            probe = RelayClient(relay_url, name, old_priv, retries=1)
+            relay_synced = False
+            registered_with_old = False
+            try:
+                existing = probe.resolve(name)
+                if existing.get("status") == "revoked":
+                    _rollback()
+                    raise vault_service.VaultError(
+                        "This identity is REVOKED on the relay and cannot be rotated. Local keys were left unchanged."
+                    )
+                if existing.get("fingerprint") == old_pub_fp:
+                    registered_with_old = True
+            except RelayError as exc:
+                if exc.status != 404:
+                    registered_with_old = relay_was_online
+
+            if registered_with_old:
+                try:
+                    probe.rotate_keys(
+                        new_ident["public_key"],
+                        new_ident["private_key"],
+                        new_pq_public_key=new_ident.get("pq_public_key", ""),
+                        new_pq_sig_public_key=new_ident.get("pq_sig_public_key", ""),
+                        new_pq_sig_private_key=new_ident.get("pq_sig_private_key", ""),
+                    )
+                    relay_synced = True
+                except Exception as exc:
+                    _rollback()
+                    detail = _relay_message(exc) if isinstance(exc, RelayError) else str(exc)
+                    raise vault_service.VaultError(
+                        f"Could not update your keys on the relay ({detail}). Your previous keys were kept unchanged."
+                    ) from exc
+            else:
+                try:
+                    new_client = RelayClient(relay_url, name, new_ident["private_key"], retries=1)
+                    new_client.register(
+                        new_ident["public_key"],
+                        pq_public_key=new_ident.get("pq_public_key", ""),
+                        pq_sig_public_key=new_ident.get("pq_sig_public_key", ""),
+                        pq_sig_private_key=new_ident.get("pq_sig_private_key", ""),
+                    )
+                    relay_synced = True
+                except Exception as exc:
+                    logger.warning("Post-rotation relay registration deferred (offline): %s", exc)
+
+            progress("Re-sealing your local vault files with the new keys…", 78)
+            entries = [
+                e for e in VaultLedger.load(owner=name)
+                if e.get("ghost_map_path") and os.path.exists(e["ghost_map_path"])
+            ]
+            rewrapped, failed = 0, []
+            for idx, entry in enumerate(entries):
+                try:
+                    vault_service.rewrap_local_entry(entry, old_ident, new_ident)
+                    rewrapped += 1
+                except Exception as exc:
+                    logger.warning("Could not re-seal vault entry %s during key rotation: %s", entry.get("id"), exc)
+                    failed.append(entry.get("original_filename", entry.get("id", "?")))
+                if entries:
+                    progress("Re-sealing your local vault files with the new keys…", 78 + int((idx + 1) * 20 / len(entries)))
+
+            progress("Done", 100)
+            return {
+                "fingerprint": public_key_fingerprint(new_ident["public_key"]),
+                "rewrapped": rewrapped,
+                "rewrap_failed": failed,
+                "relay_synced": relay_synced,
+            }
+        return Job(work, "rotate")
+
+    def after_rotate_keys(self, result: dict) -> None:
+        self.restart_relay()
+        detail = f"New fingerprint {result.get('fingerprint', '')[:17]}…"
+        if result.get("rewrapped"):
+            detail += f" · re-sealed {result['rewrapped']} vault file(s)"
+        activity.add("security", "Rotated identity keys", detail, operator=self.operator or "")
+        self.vault_changed.emit()
+        self.contacts_changed.emit()
+        self.activity_changed.emit()
+
+    def export_revocation_cert(self, dest_path: str) -> str:
+        """Generate and save an offline emergency revocation certificate (0600 permissions)."""
+        if not self.operator:
+            raise IdentityError("Unlock your identity first.")
+        cert = SecurityCore.generate_revocation_cert(self.operator)
+        security_core._atomic_write_json(dest_path, cert)
+        activity.add("security", "Saved emergency revocation certificate", operator=self.operator)
+        self.activity_changed.emit()
+        return dest_path
+
+    def make_revoke_job(self, cert_path: str = "") -> Job:
+        """
+        Permanently revoke an identity on the relay — either the currently signed-in identity
+        (authenticated) or any identity named in an offline `.ansx_revoke` certificate file.
+        """
+        client = self.relay
+        current_op = self.operator or ""
+
+        def work(progress: ProgressFn, cancelled: Callable[[], bool]) -> dict:
+            if cert_path:
+                progress("Reading offline revocation certificate…", 20)
+                try:
+                    with open(cert_path, "r") as f:
+                        cert = json.load(f)
+                except (OSError, ValueError) as exc:
+                    raise vault_service.VaultError(f"Could not read revocation certificate: {exc}") from exc
+                if not isinstance(cert, dict) or cert.get("type") != "ANSX-REVOKE-v1" or not cert.get("username"):
+                    raise vault_service.VaultError("That file is not a valid ANSX revocation certificate.")
+                progress(f"Submitting revocation for '{cert['username']}' to the relay…", 60)
+                anon = RelayClient(relay_config.get_relay_url(), retries=1)
+                anon.revoke_identity(revocation_cert=cert)
+                return {"username": cert["username"], "offline_cert": True, "self_revoked": cert["username"] == current_op}
+            if client is None or not current_op:
+                raise IdentityError("Not connected to the relay.")
+            progress(f"Revoking '{current_op}' on the relay…", 50)
+            client.revoke_identity()
+            return {"username": current_op, "offline_cert": False, "self_revoked": True}
+        return Job(work, "revoke")
+
+    def make_rotate_delivery_token_job(self) -> Job:
+        """Generate a fresh Sealed Sender delivery token on the relay and save it encrypted locally."""
+        client = self.relay
+        name = self.operator
+        if client is None or not name:
+            raise IdentityError("Connect to the relay first to rotate your Sealed Sender token.")
+
+        def work(progress: ProgressFn, cancelled: Callable[[], bool]) -> str:
+            progress("Generating a new Sealed Sender delivery token…", 50)
+            tok = client.create_delivery_token()
+            SecurityCore.set_delivery_token(name, tok)
+            return tok
+        return Job(work, "delivery-token")
+
     # ── relay session ────────────────────────────────────────────────────────
     def _set_relay_state(self, state: str, message: str) -> None:
         self.relay_state, self.relay_message = state, message
@@ -296,7 +491,59 @@ class AppController(QObject):
         import web3_bridge
         self.relay = RelayClient(relay_config.get_relay_url(), name, private_pem)
         mesh = web3_bridge.get_web3_engine()
-        self._sync = transfer.SyncPoller(self.relay, on_start=lambda: mesh.ensure_registered(name, public_pem, private_pem))
+
+        def _replenish_prekeys() -> None:
+            try:
+                if self.relay and self.relay.prekey_count() < 5:
+                    bundle = SecurityCore.generate_prekey_bundle(name, count=10)
+                    if bundle:
+                        self.relay.upload_prekeys(bundle)
+            except Exception as exc:
+                logger.debug("Prekey replenishment skipped: %s", exc)
+
+        def _ensure_delivery_token() -> None:
+            try:
+                if self.relay and not SecurityCore.get_delivery_token(name):
+                    tok = self.relay.create_delivery_token()
+                    SecurityCore.set_delivery_token(name, tok)
+            except Exception as exc:
+                logger.debug("Delivery token setup skipped: %s", exc)
+
+        def _on_relay_start() -> str:
+            res = mesh.ensure_registered(
+                name, public_pem, private_pem,
+                pq_public_key=identity.get("pq_public_key", ""),
+                pq_sig_public_key=identity.get("pq_sig_public_key", ""),
+            )
+            if res in ("registered", "ok"):
+                pin_path = os.path.join(paths.vault_home(), "kt_pins.json")
+                has_existing_pin = False
+                if os.path.exists(pin_path):
+                    try:
+                        with open(pin_path, "r") as pf:
+                            has_existing_pin = self.relay.base in (json.load(pf) or {})
+                    except Exception:
+                        has_existing_pin = True   # corrupt pin store -> fail closed
+                try:
+                    ok_kt, _, _ = self.relay.verify_transparency_log(pin_store_path=pin_path)
+                except RelayError as exc:
+                    if exc.status == 404 and not has_existing_pin:
+                        logger.debug("Legacy relay without KT endpoint; continuing without KT pin.")
+                        ok_kt = True
+                    else:
+                        logger.error("[Security] Relay Key Transparency check failed (%s) — blocking session.", exc)
+                        return "kt_error"
+                except Exception as exc:
+                    logger.error("[Security] Relay Key Transparency malformed/error (%s) — blocking session.", exc)
+                    return "kt_error"
+                if not ok_kt:
+                    logger.error("[Security] Relay Key Transparency verification FAILED — blocking relay session.")
+                    return "kt_error"
+                _replenish_prekeys()
+                _ensure_delivery_token()
+            return res
+
+        self._sync = transfer.SyncPoller(self.relay, on_start=_on_relay_start, on_poll=_replenish_prekeys)
         self._sync.inbox_updated.connect(self._on_inbox)
         self._sync.outbox_updated.connect(self._on_outbox)
         self._sync.new_items.connect(self._on_new)
@@ -307,8 +554,20 @@ class AppController(QObject):
     def _stop_relay(self) -> None:
         if self._sync is not None:
             self._sync.stop()
+            if self.relay is not None:
+                try:
+                    self.relay.http.close()
+                except Exception:
+                    pass
+                self.relay._key = None
             self._sync.wait(3000)
             self._sync = None
+        if self.relay is not None:
+            self.relay._key = None
+            try:
+                self.relay.http.close()
+            except Exception:
+                pass
         self.relay = None
 
     def restart_relay(self) -> None:
@@ -318,8 +577,8 @@ class AppController(QObject):
     def _on_sync_status(self, text: str) -> None:
         if text.startswith("●"):
             self._set_relay_state("online", "Connected")
-        elif "DIFFERENT key" in text:
-            self._set_relay_state("conflict", "This name is already taken on the relay by a different key.")
+        elif "DIFFERENT key" in text or "Key Transparency" in text:
+            self._set_relay_state("conflict", text.lstrip("⚠ ").strip())
         else:
             self._set_relay_state("offline", text.lstrip("⚠ ").strip())
 
@@ -369,8 +628,8 @@ class AppController(QObject):
             self.activity_changed.emit()
         return ok
 
-    def import_contact(self, path: str) -> str:
-        name = SecurityCore.import_contact(path)
+    def import_contact(self, path: str, replace_existing: bool = False) -> str:
+        name = SecurityCore.import_contact(path, replace_existing=replace_existing)
         activity.add("security", f"Imported and verified {name}", operator=self.operator or "")
         self.contacts_changed.emit()
         return name
@@ -385,10 +644,14 @@ class AppController(QObject):
         return SecurityCore.export_public_identity(self.operator, folder)
 
     def make_directory_job(self) -> Job:
+        client = self.relay
+
         def work(progress: ProgressFn, cancelled: Callable[[], bool]) -> list:
             import web3_bridge
             progress("Looking up people on the relay…", 30)
-            return web3_bridge.get_web3_engine().sync_global_contacts(skip_username=self.operator or "")
+            return web3_bridge.get_web3_engine().sync_global_contacts(
+                skip_username=self.operator or "", client=client
+            )
         return Job(work, "directory")
 
     # ── vault ────────────────────────────────────────────────────────────────
@@ -414,7 +677,6 @@ class AppController(QObject):
 
     def pending_sends(self, entry: dict) -> list[str]:
         """People this file was sent to who have not picked it up yet (their download needs its cloud pieces)."""
-        import json
         try:
             with open(self._sent_names_path()) as f:
                 names = json.load(f)
@@ -446,7 +708,7 @@ class AppController(QObject):
 
     def delete_entry(self, entry_id: str, cloud_deleted: int = 0) -> bool:
         entry = VaultLedger.get(entry_id)
-        ok = VaultLedger.remove_entry(entry_id)
+        ok = VaultLedger.remove_entry(entry_id, owner=self.operator)
         if ok and entry:
             where = (f" and deleted its {cloud_deleted} pieces from cloud storage" if cloud_deleted else "")
             activity.add("security", f"Removed {entry['original_filename']} from your vault{where}",
@@ -469,13 +731,16 @@ class AppController(QObject):
         """
         Key to check a package signature against: an identity here or a saved contact, else the relay's key for that
         name, saved as UNVERIFIED on first use (the same rule as sending; a later different key is refused).
+        Always returns a 3-tuple (public_pem, trust, pq_sig_pub) so ML-DSA-65 downgrade checks are enforced.
         """
         known = vault_service.known_sender_key(name)
         if known:
             return known
         try:
             import web3_bridge
-            return web3_bridge.get_web3_engine().resolve_trusted_public_key(name), "unverified"
+            pub = web3_bridge.get_web3_engine().resolve_trusted_public_key(name)
+            pq_sig_pub = (SecurityCore.get_contact_info(name) or {}).get("pq_sig_public_key", "")
+            return pub, "unverified", pq_sig_pub
         except Exception as exc:
             logger.info("No key found for signer %s: %s", name, exc)
             return None
@@ -499,19 +764,27 @@ class AppController(QObject):
 
     def _make_rebuild_job(self, package_path: str, out_path: Optional[str], name: str, fallback_name: str = "",
                           expected_sender: Optional[str] = None) -> Job:
-        private_pem = self.identity().get("private_key", "")
+        ident = self.identity()
+        private_pem = ident.get("private_key", "")
+        pq_private = ident.get("pq_private_key", "")
 
         def work(progress: ProgressFn, cancelled: Callable[[], bool]) -> dict:
             target = out_path or os.path.join(paths.tmp_dir(), "rebuild_" + secrets.token_hex(6))
             info = vault_service.reconstruct(package_path, private_pem, target, progress=progress,
-                                             lookup=self.sender_key, expected_sender=expected_sender)
+                                             lookup=self.sender_key, expected_sender=expected_sender,
+                                             pq_private_b64=pq_private)
             if not out_path:
                 final = vault_service.unique_path(
                     paths.downloads_dir(), vault_service.safe_filename(info.get("original_file") or fallback_name))
-                os.replace(target, final)
+                vault_service.move_private_file(target, final)
                 info["path"] = final
             else:
                 info["path"] = out_path
+            if info.get("sender_delivery_token") and info.get("signer") and info["signer"] != self.operator:
+                try:
+                    SecurityCore.set_contact_delivery_token(info["signer"], info["sender_delivery_token"])
+                except Exception:
+                    pass
             return info
         return Job(work, name)
 
@@ -523,20 +796,27 @@ class AppController(QObject):
     def has_pending_upload(self, entry_id: str, recipient: str) -> bool:
         return (entry_id, recipient) in self._send_resume
 
-    def make_send_job(self, entry: dict, recipient: str) -> Job:
+    def make_send_job(self, entry: dict, recipient: str, sealed: Optional[bool] = None) -> Job:
         """
-        Wrap the package for `recipient` (their PINNED key only), then upload it. If a previous attempt for the same
-        file and person was interrupted, the upload resumes from the chunks the relay already has.
+        Wrap the package for `recipient` (their PINNED key only), then upload it.
+        When the contact has a Sealed Sender `delivery_token` (and `sealed` is not explicitly False),
+        uploads anonymously via `/v1/transfers/sealed` so the relay cannot observe the sender.
+        If a previous identified upload for the same file and person was interrupted, it resumes.
         """
         identity, client = self.identity(), self.relay
         if client is None:
             raise IdentityError("Not connected to the relay.")
         key = (entry["id"], recipient)
         resume = self._send_resume.get(key)
+        my_delivery_token = self.my_delivery_token()
 
         def work(progress: ProgressFn, cancelled: Callable[[], bool]) -> dict:
             import web3_bridge
-            if resume and os.path.exists(resume["path"]):
+            contact = SecurityCore.get_contact_info(recipient) or {}
+            delivery_token = contact.get("delivery_token", "")
+            use_sealed = bool(delivery_token) if sealed is None else (bool(sealed) and bool(delivery_token))
+
+            if not use_sealed and resume and os.path.exists(resume["path"]):
                 out_path, resume_id = resume["path"], resume["id"]
                 progress(f"Resuming the upload to {recipient}…", 10)
             else:
@@ -545,7 +825,80 @@ class AppController(QObject):
                     pub = web3_bridge.get_web3_engine().resolve_trusted_public_key(recipient)
                 except ValueError as exc:
                     raise vault_service.VaultError(str(exc)) from exc
-                out_path, resume_id = vault_service.rewrap_for(entry, identity, pub), None
+                contact = SecurityCore.get_contact_info(recipient) or {}
+                delivery_token = contact.get("delivery_token", "")
+                use_sealed = bool(delivery_token) if sealed is None else (bool(sealed) and bool(delivery_token))
+                # Claim and verify a forward-secret one-time prekey (Mode 4 PQXDH) if the recipient has one.
+                # For Sealed Sender transfers, claim anonymously using delivery_token so the relay cannot
+                # correlate an authenticated prekey claim with the sealed upload seconds later!
+                prekey = None
+                claimed = None
+                if use_sealed:
+                    try:
+                        claimed = RelayClient(client.base, retries=client.retries).claim_prekey_sealed(
+                            recipient, delivery_token
+                        )
+                    except RelayError as exc:
+                        if exc.status == 403:
+                            SecurityCore.set_contact_delivery_token(recipient, "")
+                            raise vault_service.VaultError(
+                                f"{recipient}'s Sealed Sender token expired and was cleared. "
+                                "Send again to use standard delivery, or import their updated ID file."
+                            ) from exc
+                        logger.debug("Sealed prekey claim skipped (falling back to Mode 3/2): %s", exc)
+                    except Exception as exc:
+                        logger.debug("Sealed prekey claim skipped (falling back to Mode 3/2): %s", exc)
+                else:
+                    try:
+                        claimed = client.claim_prekey(recipient)
+                    except Exception as exc:
+                        logger.debug("Prekey claim skipped (falling back to Mode 3/2): %s", exc)
+                if claimed is not None:
+                    from security_core import verify_prekey_bundle
+                    if not verify_prekey_bundle(
+                        recipient, pub, claimed,
+                        recipient_pq_sig_pub_b64=contact.get("pq_sig_public_key", ""),
+                    ):
+                        raise vault_service.VaultError(
+                            f"The relay returned a tampered one-time prekey for '{recipient}' — refusing to send."
+                        )
+                    prekey = claimed
+                out_path, resume_id = vault_service.rewrap_for(
+                    entry, identity, pub,
+                    receiver_pq_pub_b64=contact.get("pq_public_key", ""),
+                    receiver_prekey=prekey,
+                    sender_delivery_token=my_delivery_token,
+                ), None
+
+            if use_sealed:
+                try:
+                    anon = RelayClient(client.base, retries=client.retries)
+                    tid = anon.send_file_sealed(
+                        out_path, recipient, delivery_token, cancel=cancelled,
+                        progress=lambda d, t: progress(
+                            f"Uploading anonymously to {recipient}…", 10 + int(d * 88 / max(t, 1))
+                        ),
+                    )
+                except RelayError as exc:
+                    _silent_remove(out_path)
+                    if exc.status == 403:
+                        # Fail closed: never silently downgrade an anonymous Sealed Sender upload to identified!
+                        SecurityCore.set_contact_delivery_token(recipient, "")
+                        raise vault_service.VaultError(
+                            f"{recipient}'s Sealed Sender token expired and was cleared. "
+                            "Send again to use standard delivery, or import their updated ID file."
+                        ) from exc
+                    raise
+                except Exception:
+                    _silent_remove(out_path)
+                    raise
+                _silent_remove(out_path)
+                try:
+                    self.remember_sent(tid, entry.get("original_filename", ""), entry.get("id", ""), recipient)
+                except OSError:
+                    pass
+                return {"id": tid, "to": recipient, "sealed": True}
+
             try:
                 tid = client.send_file(
                     out_path, recipient, resume_id=resume_id, cancel=cancelled,
@@ -573,7 +926,7 @@ class AppController(QObject):
                 self.remember_sent(tid, entry.get("original_filename", ""), entry.get("id", ""), recipient)
             except OSError:
                 pass
-            return {"id": tid, "to": recipient}
+            return {"id": tid, "to": recipient, "sealed": False}
         return Job(work, "send")
 
     # The relay only knows "a package for sam"; remember locally which file each transfer carried, so the Sent list
@@ -583,7 +936,6 @@ class AppController(QObject):
         return os.path.join(paths.vault_home(), "sent_names.json")
 
     def sent_file_name(self, transfer_id: str) -> str:
-        import json
         try:
             with open(self._sent_names_path()) as f:
                 return str(json.load(f).get(transfer_id, {}).get("file", ""))
@@ -591,7 +943,6 @@ class AppController(QObject):
             return ""
 
     def remember_sent(self, transfer_id: str, file_name: str, entry_id: str = "", to: str = "") -> None:
-        import json
         from security_core import _atomic_write_json
         try:
             with open(self._sent_names_path()) as f:
@@ -610,7 +961,6 @@ class AppController(QObject):
 
     def shared_with(self) -> dict:
         """{protected file id: [people it was sent to]} for my files, from what this computer remembers."""
-        import json
         try:
             with open(self._sent_names_path()) as f:
                 records = json.load(f)
@@ -624,30 +974,44 @@ class AppController(QObject):
                     out[r["entry"]].append(r["to"])
         return out
 
-    def after_send(self, entry: dict, recipient: str, transfer_id: str = "") -> None:
+    def after_send(self, entry: dict, recipient: str, transfer_id: str = "", sealed: bool = False) -> None:
         if transfer_id:
             self.remember_sent(transfer_id, entry.get("original_filename", ""), entry.get("id", ""), recipient)
-        activity.add("sent", f"Sent {entry['original_filename']} to {recipient}", operator=self.operator or "")
+        detail = "Sent anonymously (Sealed Sender)" if sealed else ""
+        activity.add("sent", f"Sent {entry['original_filename']} to {recipient}", detail, operator=self.operator or "")
         self.activity_changed.emit()
 
     # ── receiving ────────────────────────────────────────────────────────────
     def make_accept_job(self, item: dict, save_path: Optional[str] = None) -> Job:
         """Download, verify and open an inbox item. Default destination: Downloads/A.N.Sx Vault/<original name>."""
-        client, private_pem = self.relay, self.identity().get("private_key", "")
+        ident = self.identity()
+        client, private_pem, pq_private = self.relay, ident.get("private_key", ""), ident.get("pq_private_key", "")
         if client is None:
             raise IdentityError("Not connected to the relay.")
 
         def work(progress: ProgressFn, cancelled: Callable[[], bool]) -> dict:
-            os.makedirs(paths.incoming_dir(), mode=0o700, exist_ok=True)
-            package = os.path.join(paths.incoming_dir(), f"{item['id']}.png")
+            import re
+            tid = item.get("id", "")
+            if not isinstance(tid, str) or not re.fullmatch(r"[0-9a-f]{32}", tid):
+                raise vault_service.VaultError("Invalid transfer identifier from relay.")
+            inc_dir = os.path.realpath(paths.incoming_dir())
+            os.makedirs(inc_dir, mode=0o700, exist_ok=True)
+            package = os.path.realpath(os.path.join(inc_dir, f"{tid}.ansx"))
+            if os.path.dirname(package) != inc_dir:
+                raise vault_service.VaultError("Invalid transfer path.")
+            raw_from = item.get("from") or ""
+            sender_label = "sealed sender" if raw_from == "sealed" else (raw_from or "?")
             client.download(item, package, cancel=cancelled,
-                            progress=lambda d, t: progress(f"Downloading from {item.get('from', '?')}…", int(d * 55 / max(t, 1))))
+                            progress=lambda d, t: progress(f"Downloading from {sender_label}…", int(d * 55 / max(t, 1))))
             target = save_path or os.path.join(paths.tmp_dir(), "rebuild_" + secrets.token_hex(6))
             try:
                 info = vault_service.reconstruct(
                     package, private_pem, target,
                     progress=lambda label, pct: progress(label, 55 + int(pct * 0.45)),
-                    lookup=self.sender_key, expected_sender=item.get("from") or None)
+                    lookup=self.sender_key,
+                    expected_sender=None if raw_from == "sealed" else (raw_from or None),
+                    require_signature=True,
+                    pq_private_b64=pq_private)
             finally:
                 _silent_remove(package)
             if save_path:
@@ -655,15 +1019,22 @@ class AppController(QObject):
             else:
                 final = vault_service.unique_path(
                     paths.downloads_dir(), vault_service.safe_filename(info.get("original_file")))
-                os.replace(target, final)
+                vault_service.move_private_file(target, final)
                 info["path"] = final
-            info["from"] = item.get("from", "")
+            info["from"] = info.get("signer") if raw_from == "sealed" and info.get("signer") else item.get("from", "")
+            if info.get("sender_delivery_token") and info.get("signer") and info["signer"] != self.operator:
+                try:
+                    SecurityCore.set_contact_delivery_token(info["signer"], info["sender_delivery_token"])
+                except Exception:
+                    pass
             return info
         return Job(work, "accept")
 
     def after_receive(self, info: dict) -> None:
         activity.add("received", f"Received {info.get('original_file') or 'a file'} from {info.get('from', '?')}",
                      operator=self.operator or "")
+        if info.get("sender_delivery_token"):
+            self.contacts_changed.emit()
         self.activity_changed.emit()
 
     def cancel_outgoing(self, transfer_id: str) -> None:
@@ -676,7 +1047,8 @@ class AppController(QObject):
         if self.relay is None:
             raise IdentityError("Not connected to the relay.")
         self.relay.reject(item["id"])
-        activity.add("declined", f"Declined a file from {item.get('from', '?')}", operator=self.operator or "")
+        who = "sealed sender" if item.get("from") == "sealed" else item.get("from", "?")
+        activity.add("declined", f"Declined a file from {who}", operator=self.operator or "")
         self.activity_changed.emit()
 
     # ── settings ─────────────────────────────────────────────────────────────

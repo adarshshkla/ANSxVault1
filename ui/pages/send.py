@@ -7,7 +7,7 @@ from typing import Optional
 from PyQt6.QtCore import QSize, Qt, pyqtSignal
 from PyQt6.QtGui import QKeySequence, QShortcut
 from PyQt6.QtWidgets import (
-    QHBoxLayout, QLineEdit, QListWidget, QListWidgetItem, QVBoxLayout, QWidget,
+    QCheckBox, QHBoxLayout, QLineEdit, QListWidget, QListWidgetItem, QVBoxLayout, QWidget,
 )
 
 from security_core import VaultLedger
@@ -159,10 +159,13 @@ class SendPage(Page):
         self.rv_name = label("", "body", wrap=False)
         self.rv_name.setStyleSheet("font-weight: 650;")
         self.rv_pill = Pill("", "neutral")
+        self.rv_sealed_pill = Pill("Sealed sender", "info")
+        self.rv_sealed_pill.hide()
         who.addWidget(self.rv_avatar)
         who.addSpacing(6)
         who.addWidget(self.rv_name)
         who.addWidget(self.rv_pill)
+        who.addWidget(self.rv_sealed_pill)
         who.addStretch()
         rl.addWidget(self.rv_file)
         rl.addWidget(self.rv_size)
@@ -173,6 +176,13 @@ class SendPage(Page):
         rl.addWidget(self.rv_fp)
         self.trust_banner = Banner("", "warning", "I verified it", self._verify_now)
         rl.addWidget(self.trust_banner)
+        self.sealed_chk = QCheckBox("Hide my identity from the relay (Sealed Sender)")
+        self.sealed_chk.setToolTip(
+            "Uploads anonymously using their delivery token. The relay cannot see who sent the file "
+            "(so delivery status is not tracked in Sent); the recipient still verifies your cryptographic signature."
+        )
+        self.sealed_chk.hide()
+        rl.addWidget(self.sealed_chk)
         self.send_btn = Button("Send securely", "primary", "send", "lg")
         self.send_btn.clicked.connect(self._send)
         go = QShortcut(QKeySequence("Ctrl+Return"), self.send_btn.parentWidget() or self, self._send_shortcut)
@@ -513,6 +523,10 @@ class SendPage(Page):
         trust = self.ctl.trust(self.recipient)
         text, kind = TRUST_PILL[trust]
         self.rv_pill.set(text, kind)
+        has_sealed = bool((info or {}).get("delivery_token"))
+        self.rv_sealed_pill.setVisible(has_sealed)
+        self.sealed_chk.setVisible(has_sealed)
+        self.sealed_chk.setChecked(has_sealed)
         if trust == "verified":
             self.trust_banner.set(f"You verified {self.recipient}'s key, so this can only be opened by them.", "success")
             self.trust_banner._btn.hide()
@@ -539,6 +553,8 @@ class SendPage(Page):
         ok = len(people) - len(unverified)
         self.rv_pill.set(f"{ok} of {len(people)} verified" if len(people) > 1 else
                          TRUST_PILL[self.ctl.trust(people[0])][0], "success" if not unverified else "warning")
+        self.rv_sealed_pill.hide()
+        self.sealed_chk.hide()
         for w in (self.rv_fp_label, self.rv_fp):              # one fingerprint cannot describe several people
             w.hide()
         self.trust_banner._btn.hide()
@@ -573,8 +589,9 @@ class SendPage(Page):
         self.back_btn.setEnabled(False)
         self.stepper.clickable = False
         self.progress.start(f"Sending {entry['original_filename']} to {self.recipient}")
+        use_sealed = self.sealed_chk.isChecked() if self.sealed_chk.isVisible() else None
         try:
-            job = self.ctl.make_send_job(entry, self.recipient)
+            job = self.ctl.make_send_job(entry, self.recipient, sealed=use_sealed)
         except Exception as exc:
             self._failed(str(exc))
             return
@@ -585,13 +602,20 @@ class SendPage(Page):
     def _sent(self, entry: dict, result: dict) -> None:
         self._job = None
         self.progress.finish()
-        self.ctl.after_send(entry, result["to"], result.get("id", ""))
+        is_sealed = bool(result.get("sealed"))
+        self.ctl.after_send(entry, result["to"], result.get("id", ""), sealed=is_sealed)
         self.done_title.setText(f"Sent to {result['to']}")
         self._last_to = result["to"]
         self.again_same.setText(f"Send {result['to']} another")
         self.again_same.show()
-        self.done_text.setText(f"“{entry['original_filename']}” is in {result['to']}'s inbox. They choose whether to accept it, "
-                               "and you'll get a notification when they do.")
+        if is_sealed:
+            self.done_text.setText(
+                f"“{entry['original_filename']}” was delivered to {result['to']}'s inbox anonymously (Sealed Sender). "
+                f"The relay cannot see that you sent it, and {result['to']} will verify your signature when opening it."
+            )
+        else:
+            self.done_text.setText(f"“{entry['original_filename']}” is in {result['to']}'s inbox. They choose whether to accept it, "
+                                   "and you'll get a notification when they do.")
         motion.reveal(self.done, motion.SLOW)
         self.stepper.set_current(3)
         self.stepper.clickable = False
@@ -650,7 +674,7 @@ class SendPage(Page):
 
     def _batch_sent_one(self, entry: dict, result: dict) -> None:
         self._job = None
-        self.ctl.after_send(entry, result["to"], result.get("id", ""))
+        self.ctl.after_send(entry, result["to"], result.get("id", ""), sealed=bool(result.get("sealed")))
         self._batch_done.append((entry["original_filename"], result["to"]))
         self._batch_continue()
 

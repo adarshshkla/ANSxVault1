@@ -59,18 +59,21 @@ def run_checks(target: dict) -> tuple[bool, list[tuple[str, str]]]:
 
     ok = True
     try:
+        import courier
         url = client.generate_presigned_url("get_object", Params={"Bucket": bucket, "Key": key}, ExpiresIn=300)
-        r = requests.get(url, timeout=20)
+        local = url.startswith(("http://127.0.0.1", "http://localhost"))
+        if not local and not courier._is_safe_shard_url(url):
+            raise RuntimeError("Presigned URL points to a disallowed or private/metadata host (SSRF guard).")
+        r = requests.get(url, timeout=20, allow_redirects=False)
         if r.status_code == 200 and hashlib.sha256(r.content).digest() == hashlib.sha256(body).digest():
             out.append(("ok", "Download links work (this is what receivers use)"))
         else:
             ok = False
             out.append(("fail", f"Download link returned HTTP {r.status_code}. The key probably lacks read permission."))
-        local = url.startswith(("http://127.0.0.1", "http://localhost"))
         if url.startswith("http://") and not local:
             ok = False
             out.append(("fail", "Links are plain http://. Receivers require https:// for real storage."))
-        plain = requests.get(url.split("?")[0], timeout=20)
+        plain = requests.get(url.split("?")[0], timeout=20, allow_redirects=False)
         if plain.status_code == 200:
             ok = False
             out.append(("fail", "SECURITY: the file is readable without a signature. Make the bucket private."))

@@ -30,8 +30,10 @@ _REDACTIONS = [
     (re.compile(r"-----BEGIN [A-Z ]*PRIVATE KEY-----.*", re.S), "[key removed]"),     # a block cut off mid-line
     # cloud access keys and anything labelled as a secret, token or password
     (re.compile(r"\b(?:AKIA|ASIA)[0-9A-Z]{16}\b"), "[access key removed]"),
-    (re.compile(r"(?i)\b(secret[_ -]?(?:access[_ -]?)?key|application[_ -]?key|password|passphrase|token|"
-                r"authorization|x-ansx-signature)\b(\s*[=:]\s*|\s+)(['\"]?)[^\s'\",;]+"), r"\1\2\3[removed]"),
+    (re.compile(r"(?i)\b(secret[_ -]?(?:access[_ -]?)?key|application[_ -]?key|password|passphrase|"
+                r"(?:delivery[_ -]?)?token|revocation[_ -]?cert|pq_sig_pop|old_key_sig|"
+                r"authorization|x-ansx-(?:sig(?:nature)?|nonce|delivery-token|upload-token))\b(\s*[=:]\s*|\s+)(['\"]?)[^\s'\",;]+"), r"\1\2\3[removed]"),
+    (re.compile(r"\b(?:DATA|READ|WRITE)(?::[A-Za-z0-9]{1,64}){1,4}\b"), "[card data removed]"),
     # signed links: keep where they point, drop the signature that grants access
     (re.compile(r"(https?://[^\s?\"']+)\?[^\s\"']*(?:Signature|X-Amz|sig=|token=)[^\s\"']*", re.I), r"\1?[signed link removed]"),
     # long hex and base64 runs: private-key material, wallet keys, shard data
@@ -151,22 +153,29 @@ def build_report(dest: str, app_version: str = "?", relay_state: str = "") -> st
         facts.append(("Relay connection now", relay_state))
     width = max(len(k) for k, _v in facts)
     lines += [f"{k.ljust(width)}  {v}" for k, v in facts]
-    with zipfile.ZipFile(dest, "w", compression=zipfile.ZIP_DEFLATED) as z:
-        z.writestr("report.txt", redact("\n".join(lines) + "\n"))
-        for name in sorted(os.listdir(log_dir())) if os.path.isdir(log_dir()) else []:
-            if name.startswith("app.log"):
-                with open(os.path.join(log_dir(), name), encoding="utf-8", errors="replace") as f:
-                    z.writestr(name, redact(f.read()))                # redacted again, in case of older lines
-        try:
-            import activity
-            recent = activity.recent(100)
-            z.writestr("activity.txt", "\n".join(
-                f"{datetime.datetime.fromtimestamp(i.get('ts', 0)).strftime('%Y-%m-%d %H:%M')}  {i.get('kind', '?')}"
-                for i in recent) + "\n")                              # kinds and times only: no file or person names
-        except Exception:
-            pass
+    tmp = f"{dest}.tmp.{os.urandom(4).hex()}"
     try:
-        os.chmod(dest, 0o600)
-    except OSError:
-        pass
+        fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+        with os.fdopen(fd, "wb") as out_f:
+            with zipfile.ZipFile(out_f, "w", compression=zipfile.ZIP_DEFLATED) as z:
+                z.writestr("report.txt", redact("\n".join(lines) + "\n"))
+                for name in sorted(os.listdir(log_dir())) if os.path.isdir(log_dir()) else []:
+                    if name.startswith("app.log"):
+                        with open(os.path.join(log_dir(), name), encoding="utf-8", errors="replace") as f:
+                            z.writestr(name, redact(f.read()))        # redacted again, in case of older lines
+                try:
+                    import activity
+                    recent = activity.recent(100)
+                    z.writestr("activity.txt", "\n".join(
+                        f"{datetime.datetime.fromtimestamp(i.get('ts', 0)).strftime('%Y-%m-%d %H:%M')}  {i.get('kind', '?')}"
+                        for i in recent) + "\n")                      # kinds and times only: no file or person names
+                except Exception:
+                    pass
+        os.replace(tmp, dest)
+    finally:
+        if os.path.lexists(tmp):
+            try:
+                os.unlink(tmp)
+            except OSError:
+                pass
     return dest

@@ -1,16 +1,14 @@
 """
 ANSX Identity Mesh Bridge
-Connects the Vault application to the ANSX Sovereign Identity Mesh relay node.
-Falls back to LAN discovery + disk cache if the relay is unreachable.
+Connects the Vault application to the ANSX Sovereign Identity Relay node
+with Key Transparency verification and local disk-cache fallback.
 """
 import os
 import json
-import socket
 import logging
 import threading
 import time
-import urllib.request
-import urllib.error
+import urllib.parse
 
 logger = logging.getLogger(__name__)
 
@@ -22,43 +20,34 @@ RELAY_URL = relay_config.get_relay_url()   # kept for backwards compatibility; u
 
 _REGISTRY_PATH = os.path.expanduser("~/.ansx_vault/network_registry.json")
 _REGISTRY_LOCK = threading.Lock()
-_BROADCAST_PORT = 8097
-_BROADCAST_INTERVAL = 15
-_LISTEN_RETRY = 15          # seconds between tries while another program holds the port
 
 WEB3_ENGINE = None
 
 
 # ─── Helpers ──────────────────────────────────────────────────────────────────
 
-def _get_local_ip() -> str:
-    try:
-        s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
-        s.connect(("8.8.8.8", 80))
-        ip = s.getsockname()[0]
-        s.close()
-        return ip
-    except Exception:
-        return "127.0.0.1"
-
-
 def _relay_get(path: str) -> dict:
+    import requests
     url = f"{relay_config.get_relay_url()}{path}"
-    req = urllib.request.Request(url, headers={"User-Agent": "ANSxVault/2.0"})
-    with urllib.request.urlopen(req, timeout=5) as r:
-        return json.loads(r.read().decode())
+    if not url.startswith(("https://", "http://")):
+        raise ValueError("Invalid relay URL scheme.")
+    r = requests.get(url, headers={"User-Agent": "ANSxVault/2.0"}, timeout=5, allow_redirects=False)
+    if 300 <= r.status_code < 400:
+        raise ValueError("Relay returned an unexpected HTTP redirect (blocked for security).")
+    r.raise_for_status()
+    return r.json()
 
 
 def _relay_post(path: str, payload: dict) -> dict:
+    import requests
     url = f"{relay_config.get_relay_url()}{path}"
-    data = json.dumps(payload).encode()
-    req = urllib.request.Request(
-        url, data=data,
-        headers={"Content-Type": "application/json", "User-Agent": "ANSxVault/2.0"},
-        method="POST"
-    )
-    with urllib.request.urlopen(req, timeout=5) as r:
-        return json.loads(r.read().decode())
+    if not url.startswith(("https://", "http://")):
+        raise ValueError("Invalid relay URL scheme.")
+    r = requests.post(url, json=payload, headers={"User-Agent": "ANSxVault/2.0"}, timeout=5, allow_redirects=False)
+    if 300 <= r.status_code < 400:
+        raise ValueError("Relay returned an unexpected HTTP redirect (blocked for security).")
+    r.raise_for_status()
+    return r.json()
 
 
 # ─── Disk-persisted local cache ───────────────────────────────────────────────
@@ -74,17 +63,25 @@ def _load_cache() -> dict:
 
 
 def _save_cache(reg: dict) -> None:
+    tmp = ""
     try:
-        os.makedirs(os.path.dirname(_REGISTRY_PATH), exist_ok=True)
-        tmp = _REGISTRY_PATH + ".tmp"
-        with open(tmp, "w") as f:
+        os.makedirs(os.path.dirname(_REGISTRY_PATH), mode=0o700, exist_ok=True)
+        tmp = f"{_REGISTRY_PATH}.tmp.{os.urandom(6).hex()}"
+        fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+        with os.fdopen(fd, "w") as f:
             json.dump(reg, f, indent=2)
         os.replace(tmp, _REGISTRY_PATH)
     except Exception as e:
         logger.warning("Cache save failed: %s", e)
+    finally:
+        if tmp and os.path.lexists(tmp):
+            try:
+                os.unlink(tmp)
+            except OSError:
+                pass
 
 
-def _merge_into_cache(username: str, public_key: str, ip: str):
+def _merge_into_cache(username: str, public_key: str, ip: str = ""):
     with _REGISTRY_LOCK:
         reg = _load_cache()
         reg[username] = {"public_key": public_key, "ip": ip}
@@ -93,122 +90,38 @@ def _merge_into_cache(username: str, public_key: str, ip: str):
 
 # ─── Pin discovered peers (trust-on-first-use) ───────────────────────────────
 
-def _save_to_contacts(username: str, public_key: str, source: str = "network") -> str:
+def _save_to_contacts(username: str, public_key: str, source: str = "network",
+                      pq_public_key: str = "", pq_sig_public_key: str = "") -> str:
     """
-    Records a peer learned from the network as an UNVERIFIED pinned contact. A later,
+    Records a peer learned from the relay as an UNVERIFIED pinned contact. A later,
     different key for the same name is rejected (see SecurityCore.pin_discovered_contact).
     Returns "new" | "unchanged" | "mismatch" | "invalid".
     """
     try:
         from security_core import SecurityCore
-        return SecurityCore.pin_discovered_contact(username, public_key, source)
+        return SecurityCore.pin_discovered_contact(
+            username, public_key, source,
+            pq_public_key=pq_public_key, pq_sig_public_key=pq_sig_public_key,
+        )
     except Exception as e:
         logger.warning("[Trust] Ignoring invalid peer record for %r: %s", username, e)
         return "invalid"
-
-
-# ─── LAN broadcast fallback (same WiFi) ──────────────────────────────────────
-
-class _LANDiscovery:
-    def __init__(self):
-        self._running = False
-        self._my_entry = None
-        self._wake = threading.Event()
-        self.listening = False
-
-    def start_listener(self):
-        self._running = True
-        self._wake.clear()
-        t = threading.Thread(target=self._listen_loop, daemon=True, name="ANSX-LAN-Listen")
-        t.start()
-
-    def announce(self, username, public_key, ip):
-        self._my_entry = {"username": username, "public_key": public_key, "ip": ip}
-        t = threading.Thread(target=self._broadcast_loop, daemon=True, name="ANSX-LAN-Bcast")
-        t.start()
-
-    def _broadcast_loop(self):
-        sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
-        sock.setsockopt(socket.SOL_SOCKET, socket.SO_BROADCAST, 1)
-        msg = json.dumps(self._my_entry).encode()
-        while self._running and self._my_entry:
-            try:
-                sock.sendto(msg, ("255.255.255.255", _BROADCAST_PORT))
-            except Exception:
-                pass
-            time.sleep(_BROADCAST_INTERVAL)
-        sock.close()
-
-    @staticmethod
-    def _bind() -> socket.socket:
-        sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
-        try:
-            sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)  # cross-platform
-            if hasattr(socket, "SO_REUSEPORT") and os.name != "nt":      # (SO_REUSEPORT fails on Windows)
-                sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEPORT, 1)  # other listeners here each hear it too
-            sock.bind(("", _BROADCAST_PORT))
-            return sock
-        except OSError:
-            sock.close()
-            raise
-
-    def _listen_loop(self):
-        sock, told = None, False
-        while self._running and sock is None:
-            try:
-                sock = self._bind()
-            except OSError as e:
-                # Another program holds the port (e.g. an older copy of the app). Not fatal: keep trying, so peers
-                # on this network are found as soon as it is free, instead of never for the rest of the session.
-                if not told:
-                    logger.warning("[LAN] UDP port %d is busy (%s); will keep trying", _BROADCAST_PORT, e)
-                    told = True
-                self._wake.wait(_LISTEN_RETRY)
-        if sock is None:
-            return
-        self.listening = True
-        sock.settimeout(1.0)
-        logger.info("[LAN] Listening for peers on UDP port %d", _BROADCAST_PORT)
-        while self._running:
-            try:
-                data, addr = sock.recvfrom(65535)
-                entry = json.loads(data.decode())
-                u, pk = entry.get("username"), entry.get("public_key")
-                ip = addr[0]   # trust the packet's source address, not a self-declared one
-                if (isinstance(u, str) and isinstance(pk, str) and len(u) <= 32 and len(pk) <= 4096
-                        and _save_to_contacts(u, pk, "lan") in ("new", "unchanged")):
-                    _merge_into_cache(u, pk, ip)
-                    logger.info("[LAN] Peer seen: %s @ %s (unverified until you compare fingerprints)", u, ip)
-            except socket.timeout:
-                pass
-            except Exception:
-                pass
-        sock.close()
-        self.listening = False
-
-    def stop(self):
-        self._running = False
-        self._wake.set()                                  # end a wait for the port right away
-
-
-_LAN = _LANDiscovery()
 
 
 # ─── Main Engine ──────────────────────────────────────────────────────────────
 
 class ANSXMeshEngine:
     """
-    Connects to the ANSX Sovereign Identity Mesh for global PKI operations.
-    Falls back to LAN broadcast + disk cache when relay is unreachable.
+    Connects to the ANSX Sovereign Identity Relay for global PKI discovery & Key Transparency.
+    Falls back to the local disk cache when the relay is unreachable.
     """
 
     def __init__(self):
         self._ok_val, self._ok_at, self._ok_url = False, 0.0, ""
-        _LAN.start_listener()
         if self._relay_ok:
             logger.info("[Mesh] Connected to relay at %s", relay_config.get_relay_url())
         else:
-            logger.warning("[Mesh] Relay unreachable, operating in LAN+cache mode.")
+            logger.warning("[Mesh] Relay unreachable, operating in offline cache mode.")
 
     @property
     def _relay_ok(self) -> bool:
@@ -225,20 +138,24 @@ class ANSXMeshEngine:
         except Exception:
             return False
 
-    def register_identity(self, username: str, public_key: str, private_pem: str = "", ip_address: str = None):
+    def register_identity(self, username: str, public_key: str, private_pem: str = "", ip_address: str = "",
+                          pq_public_key: str = "", pq_sig_public_key: str = ""):
         """
         Publish this operator's public key to the relay. The request is SELF-SIGNED with the private
         key (proof of possession), so nobody can register a key they do not hold, and a taken name
-        cannot be overwritten. Always also remembered locally and announced on the LAN.
+        cannot be overwritten. Always also remembered locally in the cache.
         """
-        _merge_into_cache(username, public_key, ip_address or _get_local_ip())
-        _LAN.announce(username, public_key, ip_address or _get_local_ip())
+        _merge_into_cache(username, public_key, ip_address or "")
         if not (self._relay_ok and private_pem):
             logger.info("[Mesh] Registered locally only (relay offline or key locked).")
             return
-        self.ensure_registered(username, public_key, private_pem)
+        self.ensure_registered(
+            username, public_key, private_pem,
+            pq_public_key=pq_public_key, pq_sig_public_key=pq_sig_public_key,
+        )
 
-    def ensure_registered(self, username: str, public_key: str, private_pem: str) -> str:
+    def ensure_registered(self, username: str, public_key: str, private_pem: str,
+                          pq_public_key: str = "", pq_sig_public_key: str = "") -> str:
         """
         Idempotent: registers if the relay has never seen `username`, and refuses to continue if the relay
         already holds a DIFFERENT key for that name. Returns "registered" | "ok" | "conflict" | "offline".
@@ -259,7 +176,7 @@ class ANSXMeshEngine:
                 logger.warning("[Mesh] Relay unavailable: %s", e)
                 return "offline"
         try:
-            client.register(public_key)
+            client.register(public_key, pq_public_key=pq_public_key, pq_sig_public_key=pq_sig_public_key)
             logger.info("[Mesh] Identity '%s' anchored on the relay.", username)
             return "registered"
         except RelayError as e:
@@ -267,69 +184,265 @@ class ANSXMeshEngine:
             return "conflict" if e.status == 409 else "offline"
 
     def fetch_public_key(self, username: str) -> str:
+        from security_core import safe_name
+        safe_name(username)
+        quoted = urllib.parse.quote(username, safe="")
         # Try relay first
         if self._relay_ok:
             try:
-                data = _relay_get(f"/v1/identity/resolve/{username}")
-                # Also update our local cache with fresh data
+                data = _relay_get(f"/v1/identity/resolve/{quoted}")
                 _merge_into_cache(username, data["public_key"], data.get("ip_address", ""))
                 return data["public_key"]
             except Exception as e:
                 logger.warning("[Mesh] Relay resolve failed, using cache: %s", e)
 
-        # Fall back to local cache
+        # Fall back to local relay cache
         cache = _load_cache()
         entry = cache.get(username)
         if not entry:
             raise ValueError(f"Operator '{username}' not found on the ANSX Identity Mesh.")
         return entry["public_key"]
 
+    def _verify_kt_rotation(self, username: str, pinned_pub_pem: str, old_fp: str, new_fp: str,
+                            new_pq_pk: str = "", new_pq_sig_pk: str = "") -> bool:
+        """
+        Verify against the relay's signed Key Transparency log AND the contact's own pinned OLD public key
+        that `username` signed a cryptographic rotation proof (`old_key_sig`) transitioning `old_fp -> new_fp`
+        with no revocation. Even a 100%-compromised relay cannot forge `old_key_sig` without the old private key.
+        """
+        if not (self._relay_ok and pinned_pub_pem):
+            return False
+        try:
+            import base64
+            import hashlib
+            from cryptography.exceptions import InvalidSignature
+            from cryptography.hazmat.primitives import hashes, serialization
+            from cryptography.hazmat.primitives.asymmetric import padding as _asym_pad
+            import paths
+            from relay_client import RelayClient
+            client = RelayClient(relay_config.get_relay_url(), retries=0)
+            pin_path = os.path.join(paths.vault_home(), "kt_pins.json")
+            ok_kt, _, _ = client.verify_transparency_log(pin_store_path=pin_path)
+            if not ok_kt:
+                return False
+            seq = 0
+            cur_fp = ""
+            matched_rotate = None
+            while True:
+                page = client._json("GET", f"/v1/transparency/log?since={seq}&limit=500", auth=False)
+                entries = page.get("entries") or []
+                if not entries:
+                    break
+                for e in entries:
+                    seq = int(e["seq"])
+                    if e.get("username") != username:
+                        continue
+                    ev = e.get("event", "register")
+                    if ev == "revoke":
+                        return False
+                    if ev == "register":
+                        cur_fp = e.get("fingerprint", "")
+                        matched_rotate = None
+                    elif ev == "rotate":
+                        if e.get("prev_fp") == old_fp and e.get("fingerprint") == new_fp and cur_fp == old_fp:
+                            matched_rotate = e
+                        else:
+                            matched_rotate = None
+                        cur_fp = e.get("fingerprint", "")
+                if len(entries) < 500:
+                    break
+            if not matched_rotate or cur_fp != new_fp:
+                return False
+            expected_pq_fp = (
+                hashlib.sha256(f"{new_pq_pk}|{new_pq_sig_pk}".encode("utf-8")).hexdigest()
+                if (new_pq_pk or new_pq_sig_pk) else ""
+            )
+            entry_pq_fp = matched_rotate.get("pq_fp", "") or ""
+            if entry_pq_fp != expected_pq_fp:
+                return False
+            proof_sig_b64 = matched_rotate.get("proof_sig", "") or ""
+            if not proof_sig_b64:
+                return False
+            proof_msg = f"ANSX-ROTATE-PROOF-v1\n{username}\n{old_fp}\n{new_fp}\n{expected_pq_fp}".encode("utf-8")
+            old_pub = serialization.load_pem_public_key(pinned_pub_pem.encode("utf-8"))
+            old_pub.verify(
+                base64.b64decode(proof_sig_b64, validate=True),
+                proof_msg,
+                _asym_pad.PSS(mgf=_asym_pad.MGF1(hashes.SHA256()), salt_length=32),
+                hashes.SHA256(),
+            )
+            return True
+        except (InvalidSignature, ValueError, TypeError) as exc:
+            logger.warning("[Trust] KT rotation cryptographic proof rejected for %r: %s", username, exc)
+            return False
+        except Exception as exc:
+            logger.warning("[Trust] KT rotation verification failed for %r: %s", username, exc)
+            return False
+
+    def _verify_kt_pq_commitment(self, username: str, offered_fp: str,
+                                 offered_pq: str = "", offered_pq_sig: str = "") -> bool:
+        """
+        Verify first-contact keys offered by /v1/identity/resolve against the relay's signed
+        Key Transparency log so a malicious relay cannot strip post-quantum keys on first contact.
+        """
+        if not self._relay_ok:
+            return True
+        try:
+            import hashlib
+            import paths
+            from relay_client import RelayClient, RelayError
+            client = RelayClient(relay_config.get_relay_url(), retries=0)
+            pin_path = os.path.join(paths.vault_home(), "kt_pins.json")
+            try:
+                ok_kt, _, _ = client.verify_transparency_log(pin_store_path=pin_path)
+            except RelayError as exc:
+                if exc.status == 404:
+                    return True   # legacy relay without KT endpoint
+                return False
+            if not ok_kt:
+                return False
+            seq = 0
+            latest = None
+            while True:
+                page = client._json("GET", f"/v1/transparency/log?since={seq}&limit=500", auth=False)
+                entries = page.get("entries") or []
+                if not entries:
+                    break
+                for e in entries:
+                    seq = int(e["seq"])
+                    if e.get("username") == username:
+                        latest = e
+                if len(entries) < 500:
+                    break
+            if not latest:
+                return False
+            if latest.get("event") == "revoke":
+                return False
+            if latest.get("fingerprint") != offered_fp:
+                return False
+            kt_pq_fp = latest.get("pq_fp", "") or ""
+            offered_pq_fp = (
+                hashlib.sha256(f"{offered_pq}|{offered_pq_sig}".encode("utf-8")).hexdigest()
+                if (offered_pq or offered_pq_sig) else ""
+            )
+            if kt_pq_fp and kt_pq_fp != offered_pq_fp:
+                logger.error(
+                    "[Trust] PQ key stripping/mismatch detected for '%s': KT committed %s, relay offered %s.",
+                    username, kt_pq_fp[:12], (offered_pq_fp or "none")[:12],
+                )
+                return False
+            return True
+        except Exception as exc:
+            logger.warning("[Trust] First-contact KT verification failed for %r: %s", username, exc)
+            return False
+
     def resolve_trusted_public_key(self, username: str) -> str:
         """
         The key to encrypt to. If the contact is pinned, the pinned key wins and any different
-        key offered by the relay/cache is treated as an attack. Unknown names are pinned on first
-        use as UNVERIFIED (the UI shows the fingerprint so the user can confirm it out of band).
+        key offered by the relay/cache is treated as an attack unless proven by an old-key-signed
+        Key Transparency rotation entry. Unknown names are verified against the signed Key
+        Transparency log (preventing PQ key stripping) and pinned on first use as UNVERIFIED.
         """
         from security_core import SecurityCore, public_key_fingerprint
         pinned = SecurityCore.get_contact_info(username)
-        try:
-            offered = self.fetch_public_key(username)
-        except ValueError:
-            offered = None
+        offered, offered_pq, offered_pq_sig = None, "", ""
+        from_relay = False
+        if self._relay_ok:
+            try:
+                from security_core import safe_name
+                safe_name(username)
+                data = _relay_get(f"/v1/identity/resolve/{urllib.parse.quote(username, safe='')}")
+                if data.get("status") == "revoked":
+                    raise ValueError(f"Identity '{username}' has been REVOKED on the relay — refusing to send.")
+                offered = data["public_key"]
+                offered_pq = data.get("pq_public_key", "") or ""
+                offered_pq_sig = data.get("pq_sig_public_key", "") or ""
+                from_relay = True
+                _merge_into_cache(username, offered, data.get("ip_address", ""))
+            except ValueError:
+                raise
+            except Exception:
+                offered = None
+        if offered is None:
+            try:
+                offered = self.fetch_public_key(username)
+            except ValueError:
+                offered = None
         if pinned:
             if offered and public_key_fingerprint(offered) != pinned["fingerprint"]:
+                new_fp = public_key_fingerprint(offered)
+                if self._verify_kt_rotation(
+                    username, pinned["public_key"], pinned["fingerprint"], new_fp,
+                    offered_pq, offered_pq_sig,
+                ):
+                    if SecurityCore.update_rotated_contact(
+                        username, offered, pinned["fingerprint"],
+                        pq_public_key=offered_pq, pq_sig_public_key=offered_pq_sig,
+                    ):
+                        logger.info("[Trust] Verified Key Transparency rotation for '%s' (%s -> %s).",
+                                    username, pinned["fingerprint"][:12], new_fp[:12])
+                        return offered
                 raise ValueError(
                     f"KEY MISMATCH for '{username}': the network offered a different key than the one you "
                     f"pinned ({pinned['fingerprint'][:17]}…). Possible impersonation — refusing to send.")
             return pinned["public_key"]
         if not offered:
             raise ValueError(f"No public key known for '{username}'.")
-        if _save_to_contacts(username, offered, "relay") == "invalid":
+        if from_relay and not self._verify_kt_pq_commitment(
+            username, public_key_fingerprint(offered), offered_pq, offered_pq_sig
+        ):
+            raise ValueError(
+                f"KEY TRANSPARENCY MISMATCH for '{username}': the relay's offered keys do not match "
+                "the signed transparency log (possible post-quantum key stripping)."
+            )
+        if _save_to_contacts(
+            username, offered, "relay", pq_public_key=offered_pq, pq_sig_public_key=offered_pq_sig
+        ) == "invalid":
             raise ValueError(f"'{username}' published an invalid key.")
         return offered
 
-    def sync_global_contacts(self, skip_username: str = "") -> list:
+    def sync_global_contacts(self, skip_username: str = "", client=None) -> list:
         """
-        Pulls ALL registered users from the relay, saves their public keys
-        into ~/.ansx_vault/contacts/ so they appear in the receiver dropdown.
-        Returns the list of usernames synced.
+        Pulls registered users from the relay (authenticated via `client` or an unlocked local identity),
+        verifies first-contact PQ keys against the signed Key Transparency log, and saves them into
+        ~/.ansx_vault/contacts/. Returns the list of usernames synced.
         """
         synced = []
         if self._relay_ok:
             try:
-                data = _relay_get("/v1/identity/users")
-                for u in data.get("users", []):
-                    uname = u["username"]
+                from relay_client import RelayClient
+                from security_core import SecurityCore, public_key_fingerprint, safe_name
+                if client is None:
+                    with SecurityCore._unlock_lock:
+                        first_op = next(iter(SecurityCore._unlocked), None)
+                        first_priv = SecurityCore._unlocked[first_op].get("private_key", "") if first_op else ""
+                    if first_op and first_priv:
+                        client = RelayClient(relay_config.get_relay_url(), first_op, first_priv, retries=1)
+                if client is None:
+                    return list(_load_cache().keys())
+                usernames = client.users()
+                for uname in usernames:
                     if uname == skip_username:
                         continue   # don't add yourself as a contact
                     try:
-                        # Fetch full profile (includes public_key)
-                        profile = _relay_get(f"/v1/identity/resolve/{uname}")
+                        safe_name(uname)
+                        profile = _relay_get(f"/v1/identity/resolve/{urllib.parse.quote(uname, safe='')}")
+                        if profile.get("status") == "revoked":
+                            continue
                         pk = profile.get("public_key", "")
+                        pq_pk = profile.get("pq_public_key", "") or ""
+                        pq_sig_pk = profile.get("pq_sig_public_key", "") or ""
                         ip = profile.get("ip_address", "")
-                        if pk and _save_to_contacts(uname, pk, "relay") in ("new", "unchanged"):
-                            _merge_into_cache(uname, pk, ip)
-                            synced.append(uname)
+                        if pk:
+                            if not SecurityCore.get_contact_info(uname):
+                                if not self._verify_kt_pq_commitment(uname, public_key_fingerprint(pk), pq_pk, pq_sig_pk):
+                                    logger.warning("[Mesh] Skipping '%s': KT PQ key commitment check failed.", uname)
+                                    continue
+                            if _save_to_contacts(
+                                uname, pk, "relay", pq_public_key=pq_pk, pq_sig_public_key=pq_sig_pk
+                            ) in ("new", "unchanged"):
+                                _merge_into_cache(uname, pk, ip)
+                                synced.append(uname)
                     except Exception:
                         pass
                 if synced:
@@ -338,16 +451,20 @@ class ANSXMeshEngine:
             except Exception as e:
                 logger.warning("[Mesh] sync_global_contacts failed: %s", e)
 
-        # Fallback: return what we have locally
         return list(_load_cache().keys())
 
     def get_all_users(self) -> list:
         return self.sync_global_contacts()
 
     def is_registered(self, username: str) -> bool:
+        try:
+            from security_core import safe_name
+            safe_name(username)
+        except Exception:
+            return False
         if self._relay_ok:
             try:
-                _relay_get(f"/v1/identity/resolve/{username}")
+                _relay_get(f"/v1/identity/resolve/{urllib.parse.quote(username, safe='')}")
                 return True
             except Exception:
                 pass
@@ -363,6 +480,3 @@ def get_web3_engine() -> ANSXMeshEngine:
 
 # Keep old name for compatibility used in security_core.py
 ANSXWeb3Engine = ANSXMeshEngine
-
-
-import urllib.parse  # ensure available at module level

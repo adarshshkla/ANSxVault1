@@ -45,24 +45,29 @@ def _find_compiler() -> str:
     sys.exit("No C++ compiler found. Install g++/clang++ (or MSVC/MSYS2 on Windows), or set $CXX.")
 
 
-def build() -> str:
-    out = os.path.join(ROOT, lib_name())
+def build(sanitize: bool = False, out_path: str | None = None) -> str:
+    out = out_path or os.path.join(ROOT, lib_name())
     cxx = _find_compiler()
     ossl = os.environ.get("OPENSSL_DIR", "")
 
     if os.path.basename(cxx).lower().startswith("cl"):          # MSVC
-        cmd = [cxx, "/nologo", "/std:c++17", "/O2", "/EHsc", "/LD", SRC, f"/Fe:{out}"]
+        cmd = [cxx, "/nologo", "/std:c++17", "/O2", "/GS", "/EHsc", "/LD", SRC, f"/Fe:{out}"]
         if ossl:
             cmd += [f"/I{ossl}\\include", "/link", f"/LIBPATH:{ossl}\\lib"]
         else:
             cmd += ["/link"]
         cmd += ["libcrypto.lib", "zlib.lib"]
     else:                                                       # g++ / clang++ (all OSes)
-        cmd = [cxx, "-std=c++17", "-O2", "-Wall", "-Wextra", "-shared", SRC, "-o", out]
+        opt = ["-O1", "-g", "-fno-omit-frame-pointer", "-fsanitize=address,undefined"] if sanitize else [
+            "-O2", "-fstack-protector-strong", "-D_FORTIFY_SOURCE=2",
+        ]
+        cmd = [cxx, "-std=c++17", *opt, "-Wall", "-Wextra", "-shared", SRC, "-o", out]
         if not sys.platform.startswith("win"):
             cmd.insert(3, "-fPIC")
         else:
             cmd += ["-static-libgcc", "-static-libstdc++"]      # no libstdc++-6.dll / libgcc_s_seh-1.dll to ship
+        if sys.platform.startswith("linux") and not sanitize:
+            cmd += ["-Wl,-z,relro,-z,now"]
         if ossl:
             cmd += [f"-I{os.path.join(ossl, 'include')}", f"-L{os.path.join(ossl, 'lib')}"]
         cmd += _pkg_config("--cflags") + _pkg_config("--libs-only-L")
@@ -77,8 +82,34 @@ def build() -> str:
 
     print(" ".join(cmd))
     subprocess.run(cmd, check=True, cwd=ROOT)
-    if sys.platform.startswith("win"):
+    if sys.platform.startswith("win") and not sanitize:
         copy_windows_dependencies(out, cxx, ossl)
+    return out
+
+
+def build_fuzzer() -> str:
+    """Compile fuzz_unshatter.cpp + shatter_engine.cpp with ASan + UBSan for memory-safety fuzzing."""
+    cxx = _find_compiler()
+    ossl = os.environ.get("OPENSSL_DIR", "")
+    out = os.path.join(ROOT, "fuzz_unshatter")
+    fuzz_src = os.path.join(ROOT, "fuzz_unshatter.cpp")
+    cmd = [
+        cxx, "-std=c++17", "-O1", "-g", "-fno-omit-frame-pointer",
+        "-fsanitize=address,undefined", "-Wall", "-Wextra",
+        fuzz_src, SRC, "-o", out,
+    ]
+    if ossl:
+        cmd += [f"-I{os.path.join(ossl, 'include')}", f"-L{os.path.join(ossl, 'lib')}"]
+    cmd += _pkg_config("--cflags") + _pkg_config("--libs-only-L")
+    cmd += ["-lcrypto", "-lz"]
+    if sys.platform == "darwin" and not ossl and not _pkg_config("--cflags"):
+        r = subprocess.run(["brew", "--prefix", "openssl@3"], capture_output=True, text=True) \
+            if shutil.which("brew") else None
+        if r and r.returncode == 0:
+            p = r.stdout.strip()
+            cmd += [f"-I{p}/include", f"-L{p}/lib"]
+    print(" ".join(cmd))
+    subprocess.run(cmd, check=True, cwd=ROOT)
     return out
 
 
@@ -111,10 +142,20 @@ def copy_windows_dependencies(dll: str, cxx: str, ossl: str = "", system_dir: st
 
 
 if __name__ == "__main__":
-    path = build()
-    import engine
-    try:
-        version = engine.load_library(path).ansx_engine_version()
-    except engine.EngineError as exc:
-        sys.exit(f"Built {os.path.basename(path)}, but it does not load: {exc}")
-    print(f"built {os.path.basename(path)} (engine v{version})")
+    if "--fuzz" in sys.argv:
+        exe = build_fuzzer()
+        iters = next((a.split("=", 1)[1] for a in sys.argv[1:] if a.startswith("--iters=")), "2000")
+        print(f"built {os.path.basename(exe)} (ASan+UBSan), running {iters} iterations...")
+        subprocess.run([exe, iters], check=True, cwd=ROOT)
+    elif "--sanitize" in sys.argv:
+        base, ext = os.path.splitext(lib_name())
+        path = build(sanitize=True, out_path=os.path.join(ROOT, f"{base}_asan{ext}"))
+        print(f"built {os.path.basename(path)} (ASan+UBSan)")
+    else:
+        path = build()
+        import engine
+        try:
+            version = engine.load_library(path).ansx_engine_version()
+        except engine.EngineError as exc:
+            sys.exit(f"Built {os.path.basename(path)}, but it does not load: {exc}")
+        print(f"built {os.path.basename(path)} (engine v{version})")

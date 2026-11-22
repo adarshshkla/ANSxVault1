@@ -126,10 +126,12 @@ def create_global_buckets(dry_run: bool = False) -> list[DeploymentResult]:
     Raises EnvironmentError if credentials are not set.
     """
     access_key, secret_key = _get_credentials()
+    import secrets
+    suffix = os.environ.get("ANSX_BUCKET_SUFFIX", "").strip().lower() or secrets.token_hex(4)
     results: list[DeploymentResult] = []
 
     for i, region in enumerate(REGIONS):
-        bucket_name = f"{BUCKET_PREFIX}-{i + 1}-{region}"
+        bucket_name = f"{BUCKET_PREFIX}-{suffix}-{i + 1}-{region}"
         logger.info("Deploying shard node %d/%d → %s ...", i + 1, len(REGIONS), region)
 
         if dry_run:

@@ -34,6 +34,39 @@ CONFIG_PATH = os.environ.get("ANSX_STORAGE_TARGETS") or os.path.join(
 PRESIGN_SECONDS = 7 * 24 * 3600
 
 
+def _storage_cipher():
+    import hashlib
+    from cryptography.hazmat.primitives.ciphers.aead import AESGCM
+    import platform_secret
+    key = hashlib.sha256(b"ANSX storage_targets v1\n" + platform_secret.get_platform_secret()).digest()
+    return AESGCM(key)
+
+
+def _decrypt_secret(target: dict) -> Optional[str]:
+    enc = target.get("secret_key_enc")
+    if isinstance(enc, dict) and "nonce" in enc and "ct" in enc:
+        try:
+            aad = f"{target.get('name', '')}|{target.get('bucket', '')}".encode()
+            pt = _storage_cipher().decrypt(bytes.fromhex(enc["nonce"]), bytes.fromhex(enc["ct"]), aad)
+            return pt.decode("utf-8")
+        except Exception as exc:
+            logger.error("[Cloud] Could not decrypt secret_key for %s: %s", target.get("name"), exc)
+            return None
+    sk = target.get("secret_key")
+    return str(sk) if sk else None
+
+
+def _encrypt_target(target: dict) -> dict:
+    out = {k: v for k, v in target.items() if k not in ("secret_key", "secret_key_enc")}
+    sk = target.get("secret_key") or _decrypt_secret(target) or ""
+    if sk:
+        nonce = os.urandom(12)
+        aad = f"{out.get('name', '')}|{out.get('bucket', '')}".encode()
+        ct = _storage_cipher().encrypt(nonce, sk.encode("utf-8"), aad)
+        out["secret_key_enc"] = {"nonce": nonce.hex(), "ct": ct.hex()}
+    return out
+
+
 def load_targets(path: str = CONFIG_PATH) -> list[dict]:
     try:
         with open(path) as f:
@@ -44,11 +77,25 @@ def load_targets(path: str = CONFIG_PATH) -> list[dict]:
         logger.error("[Cloud] Cannot read storage targets %s: %s", path, exc)
         return []
     ok = []
+    saw_plaintext = False
     for t in targets:
-        if all(t.get(k) for k in ("name", "bucket", "access_key", "secret_key")):
-            ok.append(t)
+        if not isinstance(t, dict):
+            continue
+        if t.get("secret_key") and "secret_key_enc" not in t:
+            saw_plaintext = True
+        sk = _decrypt_secret(t)
+        if all(t.get(k) for k in ("name", "bucket", "access_key")) and sk:
+            item = {k: v for k, v in t.items() if k != "secret_key_enc"}
+            item["secret_key"] = sk
+            ok.append(item)
         else:
             logger.error("[Cloud] Ignoring incomplete storage target: %s", t.get("name"))
+    if saw_plaintext and ok:
+        try:
+            save_targets(ok, path=path)
+            logger.info("[Cloud] Migrated plaintext storage_targets secrets to encrypted-at-rest format.")
+        except Exception as exc:
+            logger.warning("[Cloud] Could not auto-migrate plaintext storage_targets: %s", exc)
     return ok
 
 
@@ -188,21 +235,58 @@ def build_target(provider: str, name: str, bucket: str, access_key: str, secret_
             raise ValueError("Enter the bucket's region, for example eu-west-1.")
         t.update(region=region)
     else:
+        import ipaddress
+        from urllib.parse import urlparse
         endpoint = extra.get("endpoint_url", "").strip()
-        if not endpoint.startswith(("https://", "http://")):
-            raise ValueError("Enter the full endpoint address, starting with https://")
+        p = urlparse(endpoint)
+        host = (p.hostname or "").lower()
+        is_local = host in ("127.0.0.1", "localhost", "::1")
+        if p.scheme == "http" and is_local:
+            pass
+        elif p.scheme != "https" or not p.netloc:
+            raise ValueError("Enter a full https:// endpoint address (http:// is allowed only for localhost).")
+        if host and not is_local:
+            if host.endswith((".internal", ".local")) or host == "metadata.google.internal":
+                raise ValueError("Private/internal metadata endpoints cannot be used as cloud targets.")
+            try:
+                ip = ipaddress.ip_address(host.strip("[]"))
+                if isinstance(ip, ipaddress.IPv6Address) and ip.ipv4_mapped is not None:
+                    ip = ip.ipv4_mapped
+                if not ip.is_global or ip.is_private or ip.is_loopback or ip.is_link_local or ip.is_multicast or ip.is_reserved or ip.is_unspecified:
+                    raise ValueError("Private, loopback, or metadata IP addresses cannot be used as cloud targets.")
+            except ValueError as exc:
+                if "cannot be used" in str(exc):
+                    raise
+                # Hostname (not an IP literal): if DNS resolves right now, refuse any private/metadata address.
+                import socket
+                try:
+                    infos = socket.getaddrinfo(host, p.port or 443, type=socket.SOCK_STREAM)
+                except OSError:
+                    infos = []
+                for info in infos:
+                    raw_ip = info[4][0].split("%", 1)[0]
+                    try:
+                        rip = ipaddress.ip_address(raw_ip)
+                        if isinstance(rip, ipaddress.IPv6Address) and rip.ipv4_mapped is not None:
+                            rip = rip.ipv4_mapped
+                        if not rip.is_global or rip.is_private or rip.is_loopback or rip.is_link_local or rip.is_multicast or rip.is_reserved or rip.is_unspecified:
+                            raise ValueError("Private, loopback, or metadata endpoints cannot be used as cloud targets.")
+                    except ValueError as iexc:
+                        if "cannot be used" in str(iexc):
+                            raise
         t.update(region=extra.get("region", "").strip() or "us-east-1", endpoint_url=endpoint)
     return t
 
 
 def save_targets(targets: list[dict], path: str = None) -> str:
-    """Write the targets file atomically, readable only by you (0600 where the OS supports it)."""
+    """Write the targets file atomically, readable only by you (0600) with secret keys encrypted."""
     path = path or CONFIG_PATH
     os.makedirs(os.path.dirname(path), mode=0o700, exist_ok=True)
+    sealed = [_encrypt_target(t) for t in targets]
     tmp = path + ".tmp"
     fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
     with os.fdopen(fd, "w") as f:
-        json.dump(targets, f, indent=2)
+        json.dump(sealed, f, indent=2)
     os.replace(tmp, path)
     return path
 

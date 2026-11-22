@@ -119,7 +119,8 @@ class InboxPage(Page):
         self.d_expires = KeyValue("Available for")
         self.detail.body.addWidget(self.d_size)
         self.detail.body.addWidget(self.d_expires)
-        self.detail.body.addWidget(label("Sender's key fingerprint:", "muted"))
+        self.d_fp_label = label("Sender's key fingerprint:", "muted")
+        self.detail.body.addWidget(self.d_fp_label)
         self.d_fp = Fingerprint()
         self.detail.body.addWidget(self.d_fp)
         self.d_banner = Banner("", "warning", "I verified it", self._verify)
@@ -194,8 +195,14 @@ class InboxPage(Page):
         self.inbox_list.blockSignals(True)
         self.inbox_list.clear()
         for it in items:
-            trust = self.ctl.trust(it["from"], it.get("sender_fingerprint", ""))
-            text, kind = TRUST_PILL[trust]
+            is_sealed = it.get("from") == "sealed"
+            if is_sealed:
+                trust, text, kind = "sealed", "Sealed sender", "info"
+                who_title, avatar_name = "Sealed sender", "?"
+            else:
+                trust = self.ctl.trust(it["from"], it.get("sender_fingerprint", ""))
+                text, kind = TRUST_PILL[trust]
+                who_title, avatar_name = it["from"], it["from"]
             li = QListWidgetItem()
             li.setData(Qt.ItemDataRole.UserRole, it)
             li.setSizeHint(QSize(0, 62))
@@ -203,7 +210,7 @@ class InboxPage(Page):
             left = _days_left(it["expires"]) if it.get("expires") else ""
             when = f"{human_size(it['size'])} · {time_ago(it['created'])}" + (
                 "" if not left else " · expired" if left == "expired" else f" · {left} left")   # what needs accepting soon
-            self.inbox_list.setItemWidget(li, ListRow(it["from"], when, avatar=it["from"], right=[Pill(text, kind)],
+            self.inbox_list.setItemWidget(li, ListRow(who_title, when, avatar=avatar_name, right=[Pill(text, kind)],
                                                       verified=trust == "verified"))
             if it["id"] == keep:
                 self.inbox_list.setCurrentItem(li)
@@ -245,28 +252,48 @@ class InboxPage(Page):
         it = self._current
         if not it:
             return
-        trust = self.ctl.trust(it["from"], it.get("sender_fingerprint", ""))
-        text, kind = TRUST_PILL[trust]
-        self.d_avatar.set_name(it["from"])
-        self.d_avatar.set_ring(trust == "verified")
-        self.d_from.setText(it["from"])
+        is_sealed = it.get("from") == "sealed"
         self.d_sub.setText(f"Sent {time_ago(it['created'])}")
-        self.d_pill.set(text, kind)
         self.d_size.set(human_size(it["size"]))
         self.d_expires.set(_days_left(it["expires"]))
-        self.d_fp.set(it.get("sender_fingerprint", ""))
         b = self.d_banner
-        if trust == "verified":
-            b.set(f"You verified {it['from']}'s key, so this really is from them.", "success")
+        if is_sealed:
+            trust = "sealed"
+            self.d_avatar.set_name("?")
+            self.d_avatar.set_ring(False)
+            self.d_from.setText("Sealed sender")
+            self.d_pill.set("Sealed sender", "info")
+            self.d_fp_label.hide()
+            self.d_fp.hide()
+            b.set("Sender hidden from the relay (Sealed Sender). Their real identity and cryptographic signature will "
+                  "be verified automatically when you accept and open.", "info")
             b._btn.hide()
-        elif trust == "changed":
-            b.set(f"WARNING: {it['from']}'s key is different from the one you saved. Someone may be pretending to be them. "
-                  "Do not accept unless you have confirmed with them another way.", "danger")
-            b._btn.hide()
+            self.reply_btn.hide()
         else:
-            b.set(f"You haven't verified {it['from']}'s key. Compare the fingerprint above with them by phone before "
-                  "opening anything sensitive.", "warning")
-            b._btn.setVisible(trust == "unverified")
+            trust = self.ctl.trust(it["from"], it.get("sender_fingerprint", ""))
+            text, kind = TRUST_PILL[trust]
+            self.d_avatar.set_name(it["from"])
+            self.d_avatar.set_ring(trust == "verified")
+            self.d_from.setText(it["from"])
+            self.d_pill.set(text, kind)
+            self.d_fp_label.show()
+            self.d_fp.show()
+            self.reply_btn.show()
+            from security_core import SecurityCore
+            pinned_info = SecurityCore.get_contact_info(it["from"])
+            shown_fp = (pinned_info or {}).get("fingerprint") or it.get("sender_fingerprint", "")
+            self.d_fp.set(shown_fp)
+            if trust == "verified":
+                b.set(f"You verified {it['from']}'s key, so this really is from them.", "success")
+                b._btn.hide()
+            elif trust == "changed":
+                b.set(f"WARNING: {it['from']}'s key is different from the one you saved. Someone may be pretending to be them. "
+                      "Do not accept unless you have confirmed with them another way.", "danger")
+                b._btn.hide()
+            else:
+                b.set(f"You haven't verified {it['from']}'s key. Compare the fingerprint above with them by phone before "
+                      "opening anything sensitive.", "warning")
+                b._btn.setVisible(trust == "unverified" and bool((pinned_info or {}).get("fingerprint")))
         # A changed key is the one case where accepting should not be the obvious, highlighted choice.
         self.accept_btn.set_variant("secondary" if trust == "changed" else "primary")
         size = human_size(it.get("size"))                 # what you are saying yes to, right on the button
@@ -277,8 +304,16 @@ class InboxPage(Page):
         self.decline_btn.setEnabled(not busy)
 
     def _verify(self) -> None:
+        from security_core import SecurityCore
         it = self._current
-        if it and verify_fingerprint(self, it["from"], it.get("sender_fingerprint", "")):
+        if not it or it.get("from") == "sealed":
+            return
+        pinned = SecurityCore.get_contact_info(it["from"])
+        local_fp = (pinned or {}).get("fingerprint", "")
+        relay_fp = it.get("sender_fingerprint", "")
+        if not local_fp or (relay_fp and relay_fp != local_fp):
+            return
+        if verify_fingerprint(self, it["from"], local_fp):
             self.ctl.verify_contact(it["from"])
             self._picked()
 
@@ -287,7 +322,8 @@ class InboxPage(Page):
         it = self._current
         if not it or self._job is not None:
             return
-        trust = self.ctl.trust(it["from"], it.get("sender_fingerprint", ""))
+        is_sealed = it.get("from") == "sealed"
+        trust = "sealed" if is_sealed else self.ctl.trust(it["from"], it.get("sender_fingerprint", ""))
         if trust == "changed" and not confirm(
                 self, "Key has changed",
                 f"{it['from']}'s key differs from the one you saved. Only continue if you have confirmed with them another way.",
@@ -296,7 +332,7 @@ class InboxPage(Page):
         self.result.hide()
         self.accept_btn.setEnabled(False)
         self.decline_btn.setEnabled(False)
-        self.progress.start(f"Receiving from {it['from']}")
+        self.progress.start("Receiving sealed transfer" if is_sealed else f"Receiving from {it['from']}")
         try:
             job = self.ctl.make_accept_job(it)
         except Exception as exc:
@@ -340,8 +376,9 @@ class InboxPage(Page):
 
     def _decline(self) -> None:
         it = self._current
+        who = "sealed sender" if (it and it.get("from") == "sealed") else (it["from"] if it else "")
         if not it or not confirm(self, "Decline this file?",
-                                 f"The file from {it['from']} will be deleted from the relay. They will see that you declined.",
+                                 f"The file from {who} will be deleted from the relay.",
                                  ok="Decline", danger=True):
             return
         try:
@@ -352,7 +389,9 @@ class InboxPage(Page):
             self.ctl.toast.emit(f"Could not decline: {msg}", "error")
 
     def _open_package(self) -> None:
-        path, _ = QFileDialog.getOpenFileName(self, "Open a package file", "", "Packages (*.png)")
+        path, _ = QFileDialog.getOpenFileName(
+            self, "Open a package file", "", "ANSX Packages (*.ansx *.png);;All files (*)"
+        )
         if not path or self._job is not None:
             return
         self.result.hide()

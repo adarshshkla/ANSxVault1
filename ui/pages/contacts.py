@@ -38,6 +38,12 @@ class ContactsPage(Page):
         col.addWidget(label("Read this fingerprint to the people you want to trust you.", "muted"))
         top.addWidget(self.me_avatar)
         top.addLayout(col, 1)
+        self.me_sealed_pill = Pill("Sealed sender active", "info")
+        self.me_sealed_pill.setToolTip(
+            "Your exported ID file includes your Sealed Sender delivery token so trusted contacts can send to you anonymously."
+        )
+        self.me_sealed_pill.hide()
+        top.addWidget(self.me_sealed_pill)
         export = Button("Export my ID file", "secondary", "upload", "sm")
         export.clicked.connect(self._export)
         top.addWidget(export)
@@ -91,8 +97,12 @@ class ContactsPage(Page):
         col.addWidget(self.d_name)
         col.addWidget(self.d_src)
         self.d_pill = Pill("", "neutral")
+        self.d_sealed_pill = Pill("Sealed sender", "info")
+        self.d_sealed_pill.setToolTip("Files sent to this contact can be uploaded anonymously without revealing you to the relay.")
+        self.d_sealed_pill.hide()
         head.addWidget(self.d_avatar)
         head.addLayout(col, 1)
+        head.addWidget(self.d_sealed_pill, 0, Qt.AlignmentFlag.AlignTop)
         head.addWidget(self.d_pill, 0, Qt.AlignmentFlag.AlignTop)
         self.detail.body.addLayout(head)
         self.detail.body.addWidget(label("Their key fingerprint:", "muted"))
@@ -142,6 +152,7 @@ class ContactsPage(Page):
         self.me_name.setText(name or "—")
         self.me_avatar.set_name(name or "?")
         self.me_fp.set(self.ctl.my_fingerprint())
+        self.me_sealed_pill.setVisible(bool(self.ctl.my_delivery_token()))
         needle = self.search.text().strip().lower()
         everyone = self.ctl.contacts()
         contacts = [c for c in everyone if needle in c["operator"].lower()]
@@ -164,8 +175,9 @@ class ContactsPage(Page):
             li.setData(Qt.ItemDataRole.UserRole, c["operator"])
             li.setSizeHint(QSize(0, 62))
             self.list.addItem(li)
+            pills = [Pill("Sealed", "info"), Pill(text, kind)] if c.get("delivery_token") else [Pill(text, kind)]
             self.list.setItemWidget(li, ListRow(c["operator"], c.get("fingerprint", "")[:26] + "…", avatar=c["operator"],
-                                                right=[Pill(text, kind)], verified=trust == "verified"))
+                                                right=pills, verified=trust == "verified"))
             if c["operator"] == self._selected:
                 self.list.setCurrentItem(li)
         self.list.blockSignals(False)
@@ -190,13 +202,14 @@ class ContactsPage(Page):
         self.d_name.setText(self._selected)
         src = c.get("source", "")
         where = ("Imported from a file you received" if "file-import" in src else
-                 "Found on the relay" if "relay" in src else "Seen on your network" if "lan" in src else "")
+                 "Found on the relay" if "relay" in src else "")
         last = max((o.get("created", 0) for o in self.ctl.outbox or [] if o.get("to") == self._selected), default=0)
         if last:                                          # how you know each other, at a glance
             where = f"{where} · you last sent them a file {time_ago(last)}" if where else \
                 f"You last sent them a file {time_ago(last)}"
         self.d_src.setText(where)
         self.d_pill.set(text, kind)
+        self.d_sealed_pill.setVisible(bool(c.get("delivery_token")))
         self.d_fp.set(c.get("fingerprint", ""))
         if trust == "verified":
             self.d_banner.set("You confirmed this fingerprint. Files you send them can only be opened by them.", "success")
@@ -268,9 +281,23 @@ class ContactsPage(Page):
 
     def import_path(self, path: str) -> None:
         """Add the person in an ID file (chosen with the button, or dropped on the window)."""
+        from security_core import IdentityError
         try:
             name = self.ctl.import_contact(path)
             self.select(name)
             info(self, "Contact added", f"{name} was added and marked verified, because you received their file directly.", "success")
+        except IdentityError as exc:
+            if "already exists with a different key" in str(exc) or "collides with existing contact" in str(exc):
+                if confirm(self, "Replace existing contact's key?",
+                           f"{exc}\n\nOnly replace a saved key if you confirmed the change with them directly.",
+                           ok="Replace key", danger=True):
+                    try:
+                        name = self.ctl.import_contact(path, replace_existing=True)
+                        self.select(name)
+                        info(self, "Contact updated", f"{name}'s key was replaced and marked verified.", "success")
+                    except Exception as exc2:
+                        info(self, "Could not import", str(exc2), "error")
+            else:
+                info(self, "Could not import", str(exc), "error")
         except Exception as exc:
             info(self, "Could not import", str(exc), "error")

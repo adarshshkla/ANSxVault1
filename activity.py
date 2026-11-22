@@ -28,10 +28,18 @@ def add(kind: str, title: str, detail: str = "", operator: str = "") -> dict:
     with _lock:
         items = [item] + _load()
         os.makedirs(paths.vault_home(), mode=0o700, exist_ok=True)
-        tmp = paths.activity_file() + ".tmp"
-        with open(tmp, "w") as f:
-            json.dump(items[:MAX_ITEMS], f)
-        os.replace(tmp, paths.activity_file())
+        tmp = f"{paths.activity_file()}.tmp.{os.urandom(6).hex()}"
+        try:
+            fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+            with os.fdopen(fd, "w") as f:
+                json.dump(items[:MAX_ITEMS], f)
+            os.replace(tmp, paths.activity_file())
+        finally:
+            if os.path.lexists(tmp):
+                try:
+                    os.unlink(tmp)
+                except OSError:
+                    pass
     return item
 
 

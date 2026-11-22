@@ -734,7 +734,7 @@ class MainWindow(QMainWindow):
             self.engine_banner_pill.set("Encryption engine missing — run build_engine.py", "danger")
 
     def _new_transfers(self, items: list) -> None:
-        names = ", ".join(sorted({i["from"] for i in items}))
+        names = ", ".join(sorted({"Sealed sender" if i.get("from") == "sealed" else i["from"] for i in items}))
         self.toasts.show_toast(f"New file from {names}. Click here to open your inbox.", "info", 7000,
                                on_click=lambda: self.root_stack.currentIndex() == 1 and self.go("inbox"))
         QApplication.alert(self)

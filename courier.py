@@ -12,11 +12,14 @@ from __future__ import annotations
 
 import base64
 import hashlib
+import ipaddress
 import logging
 import os
 import re
 import shutil
+import socket
 from typing import Optional
+from urllib.parse import urlparse
 
 logger = logging.getLogger(__name__)
 
@@ -27,6 +30,80 @@ _MAX_SHARD_BYTES = 2 * 1024 ** 3
 
 class CourierError(RuntimeError):
     pass
+
+
+def _resolve_safe_shard_url(url: str) -> Optional[tuple]:
+    """
+    Validate a shard URL and resolve its IP once (prevents DNS-rebinding TOCTOU).
+    Returns (parsed, pinned_ip) or None if unsafe.
+    """
+    try:
+        parsed = urlparse(url)
+    except ValueError:
+        return None
+    host = (parsed.hostname or "").strip().lower()
+    if not host:
+        return None
+    allow_local = os.environ.get("ANSX_ALLOW_LOCALHOST_SHARDS") == "1"
+    is_loopback_name = host in ("127.0.0.1", "localhost", "::1")
+    if parsed.scheme == "http":
+        if not (allow_local and is_loopback_name):
+            return None
+    elif parsed.scheme != "https":
+        return None
+
+    port = parsed.port or (443 if parsed.scheme == "https" else 80)
+    try:
+        infos = socket.getaddrinfo(host, port, type=socket.SOCK_STREAM)
+    except OSError:
+        return None
+    if not infos:
+        return None
+    pinned_ip = None
+    for info in infos:
+        raw_ip = info[4][0].split("%", 1)[0]
+        try:
+            ip = ipaddress.ip_address(raw_ip)
+            if isinstance(ip, ipaddress.IPv6Address) and ip.ipv4_mapped is not None:
+                ip = ip.ipv4_mapped
+        except ValueError:
+            return None
+        if ip.is_loopback and allow_local:
+            pinned_ip = pinned_ip or str(ip)
+            continue
+        if not ip.is_global or ip.is_private or ip.is_loopback or ip.is_link_local or ip.is_multicast or ip.is_reserved or ip.is_unspecified:
+            return None
+        pinned_ip = pinned_ip or str(ip)
+    return (parsed, pinned_ip) if pinned_ip else None
+
+
+def _is_safe_shard_url(url: str) -> bool:
+    return _resolve_safe_shard_url(url) is not None
+
+
+def _pinned_get(url: str, parsed, pinned_ip: str):
+    """Connect directly to `pinned_ip` while preserving TLS SNI, certificate hostname verification, and Host header."""
+    import requests
+    from requests.adapters import HTTPAdapter
+    from urllib.parse import urlunparse
+
+    host = parsed.hostname
+    ip_host = f"[{pinned_ip}]" if ":" in pinned_ip else pinned_ip
+    pinned_netloc = f"{ip_host}:{parsed.port}" if parsed.port else ip_host
+    pinned_url = urlunparse((parsed.scheme, pinned_netloc, parsed.path, parsed.params, parsed.query, ""))
+
+    class _PinnedTLSAdapter(HTTPAdapter):
+        def init_poolmanager(self, *args, **kwargs):
+            if parsed.scheme == "https":
+                kwargs["assert_hostname"] = host
+                kwargs["server_hostname"] = host
+            return super().init_poolmanager(*args, **kwargs)
+
+    session = requests.Session()
+    session.mount(f"{parsed.scheme}://", _PinnedTLSAdapter())
+    return session, session.get(
+        pinned_url, headers={"Host": parsed.netloc}, stream=True, timeout=(10, 60), allow_redirects=False
+    )
 
 
 def _sha256(path: str) -> str:
@@ -72,18 +149,23 @@ def refresh_manifest_urls(manifest: dict, dispatcher) -> dict:
 
 
 def _download(url: str, dest: str, expected_sha: Optional[str]) -> bool:
-    import requests
-    low = url.lower()
-    local_dev = low.startswith(("http://127.0.0.1", "http://localhost", "http://[::1]"))
-    if not (low.startswith("https://") or local_dev):
-        logger.warning("[Fetch] Refusing non-HTTPS shard URL.")
+    resolved = _resolve_safe_shard_url(url)
+    if not resolved:
+        logger.warning("[Fetch] Refusing unsafe or non-HTTPS shard URL.")
         return False
+    parsed, pinned_ip = resolved
     h = hashlib.sha256()
     total = 0
+    session = None
     try:
-        with requests.get(url, stream=True, timeout=(10, 60)) as r:
+        session, resp = _pinned_get(url, parsed, pinned_ip)
+        with resp as r:
+            if 300 <= r.status_code < 400:
+                logger.warning("[Fetch] Refusing HTTP redirect from shard URL.")
+                return False
             r.raise_for_status()
-            with open(dest, "wb") as f:
+            fd = os.open(dest, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+            with os.fdopen(fd, "wb") as f:
                 for chunk in r.iter_content(1 << 20):
                     total += len(chunk)
                     if total > _MAX_SHARD_BYTES:
@@ -92,7 +174,15 @@ def _download(url: str, dest: str, expected_sha: Optional[str]) -> bool:
                     f.write(chunk)
     except Exception as exc:
         logger.warning("[Fetch] Download failed: %s", exc)
+        if os.path.exists(dest):
+            try:
+                os.remove(dest)
+            except OSError:
+                pass
         return False
+    finally:
+        if session is not None:
+            session.close()
     if expected_sha and h.hexdigest() != expected_sha:
         logger.error("[Fetch] Hash mismatch for %s; discarding.", os.path.basename(dest))
         os.remove(dest)
@@ -111,26 +201,46 @@ def fetch_shards(manifest: dict, dest_dir: str) -> int:
         shutil.rmtree(dest_dir)
     os.makedirs(dest_dir, mode=0o700)
     hashes = manifest.get("shard_sha256") or {}
+    require_hashes = int(manifest.get("version", 2) or 2) >= 2
+    sha_re = re.compile(r"^[0-9a-f]{64}$")
     good = set()
 
     for fname, b64 in (manifest.get("shard_payload") or {}).items():
         m = SHARD_NAME_RE.match(fname)
         if not m:
             raise CourierError(f"Manifest contains an illegal shard name: {fname!r}")
-        data = base64.b64decode(b64)
+        if not isinstance(b64, str) or len(b64) > 256 * 1024 * 1024:
+            raise CourierError(f"Inline shard {fname!r} is malformed or too large.")
+        try:
+            data = base64.b64decode(b64, validate=True)
+        except Exception:
+            logger.error("[Fetch] Inline shard %s has invalid base64; skipped.", fname)
+            continue
         idx = m.group(1)
-        if hashes.get(idx) and hashlib.sha256(data).hexdigest() != hashes[idx]:
+        expected_sha = hashes.get(idx)
+        if require_hashes and (not isinstance(expected_sha, str) or not sha_re.fullmatch(expected_sha)):
+            logger.error("[Fetch] Missing or invalid shard_sha256 for inline shard %s; skipped.", fname)
+            continue
+        if expected_sha and hashlib.sha256(data).hexdigest() != expected_sha:
             logger.error("[Fetch] Inline shard %s failed its hash check; skipped.", fname)
             continue
-        with open(os.path.join(dest_dir, fname), "wb") as f:
+        fd = os.open(os.path.join(dest_dir, fname), os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+        with os.fdopen(fd, "wb") as f:
             f.write(data)
         good.add(int(idx))
 
     for k, url in (manifest.get("cloud_urls") or {}).items():
-        idx = int(k) + 1
-        if idx in good or not 1 <= idx <= 12:
+        try:
+            idx = int(k) + 1
+        except (TypeError, ValueError):
             continue
-        if _download(url, os.path.join(dest_dir, f"fragment_{idx}.ansx"), hashes.get(str(idx))):
+        if idx in good or not 1 <= idx <= 12 or not isinstance(url, str):
+            continue
+        expected_sha = hashes.get(str(idx))
+        if require_hashes and (not isinstance(expected_sha, str) or not sha_re.fullmatch(expected_sha)):
+            logger.error("[Fetch] Missing or invalid shard_sha256 for cloud shard %d; skipped.", idx)
+            continue
+        if _download(url, os.path.join(dest_dir, f"fragment_{idx}.ansx"), expected_sha):
             good.add(idx)
 
     if len(good) < K_DATA:

@@ -1228,3 +1228,48 @@ def test_after_sending_you_can_send_the_same_person_another(signed_in, monkeypat
     page._last_to = "sam"
     page._again_same()
     assert asked == ["sam"]
+
+
+def test_opening_pages_never_opens_a_stray_window(signed_in):
+    """
+    Regression: each protected file's piece map made itself visible before it had a parent, so it opened as a window
+    of its own for a moment. On macOS every row flashed one, the app lost focus and Terminal came to the front.
+    """
+    from PyQt6.QtCore import QEvent, QObject
+    from ui.widgets import PieceMap
+    _ctl, win = signed_in
+    for i in range(3):
+        VaultLedger.add_entry(f"stray{i}.pdf", f"/x/s{i}.png", "2026-09-25 09:00:00", size=10,
+                              storage={"cloud": 8, "inline": 4}, owner="ux_user")
+
+    class Spy(QObject):
+        seen: list = []
+
+        def eventFilter(self, obj, ev):
+            if ev.type() == QEvent.Type.Show and isinstance(obj, QWidget) and obj.isWindow() and obj is not win:
+                Spy.seen.append(type(obj).__name__)
+            return False
+    from PyQt6.QtWidgets import QWidget
+    spy = Spy()
+    app.installEventFilter(spy)
+    try:
+        for key in ("vault", "send", "home", "inbox", "contacts", "settings"):
+            win.go(key)
+            pump(0.1)
+    finally:
+        app.removeEventFilter(spy)
+    assert not Spy.seen, f"windows that flashed open: {Spy.seen}"
+    maps = win.pages["vault"].findChildren(PieceMap)
+    win.go("vault")
+    pump(0.1)
+    with_pieces = [m for m in win.pages["vault"].findChildren(PieceMap) if m._cloud + m._inline]
+    assert maps and with_pieces and all(m.isVisible() for m in with_pieces)   # still shown in their rows
+
+
+def test_an_error_in_a_click_or_timer_is_logged_and_the_app_keeps_running(caplog):
+    import main
+    try:
+        1 / 0
+    except ZeroDivisionError as exc:
+        main._keep_running_on_error(type(exc), exc, exc.__traceback__)   # returns: no abort, no raise
+    assert "Unexpected error (the app kept running)" in caplog.text and "ZeroDivisionError" in caplog.text

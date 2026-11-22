@@ -1,6 +1,7 @@
 import hashlib
 import hmac
 import logging
+import os
 import re
 import serial
 import serial.tools.list_ports
@@ -88,7 +89,7 @@ def reader_status() -> str:
 
 
 class HardwareNFCBridge:
-    proto = 1                                     # firmware protocol; 2 = per-card keys + same-card writes
+    proto = PROTOCOL                              # firmware protocol; 2 = per-card keys + same-card writes
     last_uid: str | None = None                   # card seen by the last successful read (protocol 2)
     last_key: str | None = None                   # "C" = the card's own key, "D" = still the factory key
 
@@ -96,6 +97,7 @@ class HardwareNFCBridge:
         self.baud_rate = baud_rate
         self.port = find_reader_port()
         self.ser = None
+        self.proto = 1
         if not self.port:
             return
         try:
@@ -190,7 +192,7 @@ class HardwareNFCBridge:
             line = self._exchange(f"UID:{ms}", ms / 1000 + 3)
             if line.startswith("UID:"):
                 uid = line[4:].strip().upper()
-                if len(uid) != 8:
+                if not re.fullmatch(r"[0-9A-F]{8}", uid):
                     raise ReaderError("This kind of card is not supported. Use a Mifare Classic 1K card.")
                 return uid
             if line and line != "ERROR: No card":
@@ -204,11 +206,21 @@ class HardwareNFCBridge:
             raise CardLocked("This card is protected with a key from another computer, so it cannot be used here. "
                              "Use a blank card, or the computer this card was set up on.")
 
+    def _require_v2_or_legacy(self) -> bool:
+        if self.proto >= PROTOCOL:
+            return False
+        if os.environ.get("ANSX_ALLOW_LEGACY_V1") == "1":
+            return True
+        raise ReaderError(
+            "Card reader firmware is outdated (protocol v1 uses factory keys and no same-card check). "
+            "Flash arduino_nfc/arduino_nfc.ino v2 or set ANSX_ALLOW_LEGACY_V1=1."
+        )
+
     def read_payload_from_tag(self, timeout=30, cancelled=None) -> str | None:
         """The secret stored on the card, "" for a blank card, or None if no card was read in time."""
         if not self.is_connected():
             return None
-        if self.proto < PROTOCOL:
+        if self._require_v2_or_legacy():
             return self._read_v1(timeout)
         self.last_uid = self.last_key = None
         uid = self.wait_for_card(timeout, cancelled)
@@ -230,7 +242,7 @@ class HardwareNFCBridge:
         """
         if not self.is_connected():
             return False
-        if self.proto < PROTOCOL:
+        if self._require_v2_or_legacy():
             return self._write_v1(payload, timeout)
         raw = payload.encode("ascii")
         if len(raw) > 16:

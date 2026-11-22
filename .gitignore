@@ -14,6 +14,10 @@ default_config.json
 .env
 storage_targets.json
 *.ansx_id
+*.ansx_revoke
+*.prekeys.enc
+*.delivery_token.enc
+kt_pins.json
 identities/
 .ansx_vault/
 
@@ -24,6 +28,10 @@ dist/
 *.log
 libshatter.so
 libshatter.dylib
+libshatter_asan.so
+libshatter_asan.dylib
+fuzz_unshatter
+fuzz_unshatter.dSYM/
 shatter.dll
 /*.dll
 *.obj

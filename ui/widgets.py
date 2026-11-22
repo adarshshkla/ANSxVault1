@@ -45,6 +45,7 @@ def clear_layout(layout) -> None:
 
 def label(text: str = "", role: str = "body", wrap: bool = True, selectable: bool = False) -> QLabel:
     lb = QLabel(text)
+    lb.setTextFormat(Qt.TextFormat.PlainText)
     lb.setProperty("role", role)
     lb.setWordWrap(wrap)
     if selectable:
@@ -261,6 +262,7 @@ class ElidedLabel(QLabel):
 
     def __init__(self, text: str = "", role: str = "body", parent=None):
         super().__init__(parent)
+        self.setTextFormat(Qt.TextFormat.PlainText)
         self.setProperty("role", role)
         self._full = ""
         self.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
@@ -614,7 +616,7 @@ class Avatar(QWidget):
         p = QPainter(self)
         p.setRenderHint(QPainter.RenderHint.Antialiasing)
         palette, ink = theme.avatar_colors()
-        idx = int(hashlib.md5(self._name.encode()).hexdigest(), 16) % len(palette)
+        idx = int(hashlib.sha256(self._name.encode()).hexdigest(), 16) % len(palette)
         p.setBrush(QColor(palette[idx]))
         p.setPen(Qt.PenStyle.NoPen)
         if getattr(self, "_ring", False):
@@ -1274,7 +1276,10 @@ class PieceMap(QWidget):
         self.setToolTip("All pieces inside the package" if not self._cloud else
                         f"{self._cloud} of {n} pieces in cloud storage" + (f", {self._inline} inside the package"
                                                                              if self._inline else ""))
-        self.setVisible(n > 0)
+        if n == 0:
+            # Only ever hide here. Shown before it has a parent (it is made first, then put in its row), a widget is a
+            # window of its own: on macOS each row flashed one open and the app lost focus (Terminal came forward).
+            self.hide()
 
     def paintEvent(self, _e) -> None:
         p = QPainter(self)

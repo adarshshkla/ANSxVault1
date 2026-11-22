@@ -42,6 +42,7 @@
 #include <openssl/crypto.h>
 #include <openssl/evp.h>
 #include <openssl/hmac.h>
+#include <openssl/opensslv.h>
 #include <openssl/rand.h>
 #include <openssl/sha.h>
 
@@ -61,7 +62,15 @@ static const size_t HEADER_SIZE = 52;
 static const size_t SALT_LEN = 32;
 static const size_t GCM_NONCE = 12;
 static const size_t GCM_TAG = 16;
-static const uint64_t MAX_PAYLOAD = 1ULL << 31;   // 2 GiB hard cap (all data is held in RAM)
+static const uint64_t MAX_PAYLOAD = (1ULL << 31) - (32ULL << 20);   // ~2016 MiB cap (keeps compressBound + header safely < INT_MAX)
+static const size_t EVP_CHUNK = 1U << 28;                            // 256 MiB per EVP_*Update call (prevents signed int overflow)
+
+struct ScopedCleanse {
+    Bytes& buf;
+    ~ScopedCleanse() {
+        if (!buf.empty()) OPENSSL_cleanse(buf.data(), buf.size());
+    }
+};
 
 // All 16 primitive polynomials of degree 8 over GF(2) (verified: each generates a group of order 255).
 static const uint16_t PRIMITIVE_POLYS[16] = {
@@ -203,8 +212,12 @@ static Bytes gcm_encrypt(const Bytes& plain, const Bytes& key, const Bytes& aad)
         EVP_CIPHER_CTX_ctrl(ctx, EVP_CTRL_GCM_SET_IVLEN, (int)GCM_NONCE, nullptr) == 1 &&
         EVP_EncryptInit_ex(ctx, nullptr, nullptr, key.data(), blob.data()) == 1 &&
         EVP_EncryptUpdate(ctx, nullptr, &len, aad.data(), (int)aad.size()) == 1;
-    if (ok && !plain.empty())
-        ok = EVP_EncryptUpdate(ctx, blob.data() + GCM_NONCE, &len, plain.data(), (int)plain.size()) == 1;
+    size_t off = 0;
+    while (ok && off < plain.size()) {
+        size_t take = std::min(EVP_CHUNK, plain.size() - off);
+        ok = EVP_EncryptUpdate(ctx, blob.data() + GCM_NONCE + off, &len, plain.data() + off, (int)take) == 1;
+        off += take;
+    }
     int flen = 0;
     ok = ok && EVP_EncryptFinal_ex(ctx, blob.data() + GCM_NONCE + plain.size(), &flen) == 1 &&
          EVP_CIPHER_CTX_ctrl(ctx, EVP_CTRL_GCM_GET_TAG, (int)GCM_TAG, blob.data() + GCM_NONCE + plain.size()) == 1;
@@ -224,8 +237,12 @@ static Bytes gcm_decrypt(const Bytes& blob, const Bytes& key, const Bytes& aad) 
         EVP_CIPHER_CTX_ctrl(ctx, EVP_CTRL_GCM_SET_IVLEN, (int)GCM_NONCE, nullptr) == 1 &&
         EVP_DecryptInit_ex(ctx, nullptr, nullptr, key.data(), blob.data()) == 1 &&
         EVP_DecryptUpdate(ctx, nullptr, &len, aad.data(), (int)aad.size()) == 1;
-    if (ok && clen)
-        ok = EVP_DecryptUpdate(ctx, plain.data(), &len, blob.data() + GCM_NONCE, (int)clen) == 1;
+    size_t off = 0;
+    while (ok && off < clen) {
+        size_t take = std::min(EVP_CHUNK, clen - off);
+        ok = EVP_DecryptUpdate(ctx, plain.data() + off, &len, blob.data() + GCM_NONCE + off, (int)take) == 1;
+        off += take;
+    }
     Bytes tag(blob.end() - GCM_TAG, blob.end());
     ok = ok && EVP_CIPHER_CTX_ctrl(ctx, EVP_CTRL_GCM_SET_TAG, (int)GCM_TAG, tag.data()) == 1;
     int flen = 0;
@@ -251,19 +268,126 @@ static uint64_t get_be(const unsigned char* p, int nbytes) {
 // Paths arrive as UTF-8 from Python; u8path keeps non-ASCII names working on Windows.
 static fs::path P(const std::string& utf8) { return fs::u8path(utf8); }
 
+#if !defined(_WIN32)
+#  include <fcntl.h>
+#  include <sys/stat.h>
+#  include <unistd.h>
+#endif
+
 static void restrict_perms(const fs::path& p, bool dir) {
     std::error_code ec;   // best effort: no-op semantics on filesystems without POSIX modes
     fs::permissions(p, dir ? fs::perms::owner_all : (fs::perms::owner_read | fs::perms::owner_write),
                     fs::perm_options::replace, ec);
 }
 
-static Bytes read_file(const std::string& path) {
+static bool write_private_file(const std::string& path, const unsigned char* data, size_t len) {
+#if !defined(_WIN32)
+    int flags = O_WRONLY | O_CREAT | O_TRUNC;
+#  ifdef O_NOFOLLOW
+    flags |= O_NOFOLLOW;
+#  endif
+    int fd = ::open(path.c_str(), flags, S_IRUSR | S_IWUSR);
+    if (fd < 0) return false;
+    size_t off = 0;
+    while (off < len) {
+        ssize_t n = ::write(fd, data + off, len - off);
+        if (n <= 0) {
+            ::close(fd);
+            return false;
+        }
+        off += (size_t)n;
+    }
+    bool ok = (::close(fd) == 0);
+    return ok;
+#else
+    std::ofstream f(P(path), std::ios::binary | std::ios::trunc);
+    if (!f.is_open()) return false;
+    if (len) f.write((const char*)data, (std::streamsize)len);
+    f.close();
+    if (!f) return false;
+    restrict_perms(P(path), false);
+    return true;
+#endif
+}
+
+struct PrivateFileWriter {
+    std::string path_;
+    bool committed_ = false;
+#if !defined(_WIN32)
+    int fd_ = -1;
+#else
+    std::ofstream out_;
+#endif
+    explicit PrivateFileWriter(const std::string& path) : path_(path) {
+#if !defined(_WIN32)
+        int flags = O_WRONLY | O_CREAT | O_TRUNC;
+#  ifdef O_NOFOLLOW
+        flags |= O_NOFOLLOW;
+#  endif
+        fd_ = ::open(path.c_str(), flags, S_IRUSR | S_IWUSR);
+#else
+        out_.open(P(path), std::ios::binary | std::ios::trunc);
+#endif
+    }
+    bool is_open() const {
+#if !defined(_WIN32)
+        return fd_ >= 0;
+#else
+        return out_.is_open();
+#endif
+    }
+    bool write_all(const unsigned char* data, size_t len) {
+#if !defined(_WIN32)
+        size_t off = 0;
+        while (off < len) {
+            ssize_t n = ::write(fd_, data + off, len - off);
+            if (n <= 0) return false;
+            off += (size_t)n;
+        }
+        return true;
+#else
+        if (len) out_.write((const char*)data, (std::streamsize)len);
+        return (bool)out_;
+#endif
+    }
+    bool finish() {
+#if !defined(_WIN32)
+        if (fd_ < 0) return false;
+        bool ok = (::close(fd_) == 0);
+        fd_ = -1;
+        committed_ = ok;
+        return ok;
+#else
+        out_.close();
+        bool ok = (bool)out_;
+        if (ok) restrict_perms(P(path_), false);
+        committed_ = ok;
+        return ok;
+#endif
+    }
+    ~PrivateFileWriter() {
+#if !defined(_WIN32)
+        if (fd_ >= 0) ::close(fd_);
+#else
+        if (out_.is_open()) out_.close();
+#endif
+        if (!committed_) {
+            std::error_code ec;
+            fs::remove(P(path_), ec);
+        }
+    }
+};
+
+static Bytes read_file(const std::string& path, uint64_t max_bytes = MAX_PAYLOAD) {
     std::ifstream f(P(path), std::ios::binary | std::ios::ate);
     if (!f.is_open()) throw std::runtime_error("open failed");
-    std::streamsize size = f.tellg();
+    std::streampos pos = f.tellg();
+    if (pos < 0) throw std::runtime_error("unseekable input");
+    uint64_t size = (uint64_t)pos;
+    if (size >= max_bytes) throw std::overflow_error("input too large");
     f.seekg(0, std::ios::beg);
     Bytes buf((size_t)size);
-    if (size > 0 && !f.read((char*)buf.data(), size)) throw std::runtime_error("read failed");
+    if (size > 0 && !f.read((char*)buf.data(), (std::streamsize)size)) throw std::runtime_error("read failed");
     return buf;
 }
 
@@ -277,15 +401,20 @@ static Bytes make_aad(const Bytes& salt, uint64_t blob_len) {
 
 static int do_shatter(const std::string& input_path, const std::string& shard_dir,
                       const std::string& c1, const std::string& c2) {
-    Bytes raw = read_file(input_path);
+    Bytes raw;
+    ScopedCleanse cleanse_raw{raw};
+    try { raw = read_file(input_path, MAX_PAYLOAD); }
+    catch (const std::overflow_error&) { return -5; }
     if (raw.size() >= MAX_PAYLOAD) return -5;
 
     // plaintext = raw_len(8) || zlib(raw)
     uLongf comp_size = compressBound((uLong)raw.size());
     Bytes comp(comp_size);
+    ScopedCleanse cleanse_comp{comp};
     if (compress(comp.data(), &comp_size, raw.data(), (uLong)raw.size()) != Z_OK) return -2;
     comp.resize(comp_size);
     Bytes plain;
+    ScopedCleanse cleanse_plain{plain};
     put_be(plain, raw.size(), 8);
     plain.insert(plain.end(), comp.begin(), comp.end());
     OPENSSL_cleanse(raw.data(), raw.size());
@@ -341,12 +470,7 @@ static int do_shatter(const std::string& input_path, const std::string& shard_di
         out.insert(out.end(), shards[i].begin(), shards[i].end());
 
         std::string path = shard_dir + "/fragment_" + std::to_string(i + 1) + ".ansx";
-        std::ofstream f(P(path), std::ios::binary | std::ios::trunc);
-        if (!f.is_open()) return -4;
-        f.write((const char*)out.data(), (std::streamsize)out.size());
-        f.close();
-        if (!f) return -4;
-        restrict_perms(P(path), false);
+        if (!write_private_file(path, out.data(), out.size())) return -4;
     }
     return 0;
 }
@@ -364,7 +488,8 @@ static bool parse_shard(const std::string& path, ShardFile& out) {
     out.blob_len = get_be(&b[40], 8);
     uint32_t crc = (uint32_t)get_be(&b[48], 4);
     out.data.assign(b.begin() + HEADER_SIZE, b.end());
-    if (out.blob_len == 0 || out.blob_len > MAX_PAYLOAD * 2) return false;
+    static const uint64_t MAX_BLOB = MAX_PAYLOAD + (MAX_PAYLOAD >> 8) + 1024;
+    if (out.blob_len == 0 || out.blob_len > MAX_BLOB) return false;
     if (out.data.size() != (out.blob_len + K_DATA - 1) / K_DATA) return false;
     return crc32(0L, out.data.data(), (uInt)out.data.size()) == crc;
 }
@@ -394,50 +519,160 @@ static int do_unshatter(const std::string& shard_dir, const std::string& out_fil
         if (g.size() > group.size()) group = g;
     }
     if ((int)group.size() < K_DATA) return -10;   // not enough intact shards
-    group.resize(K_DATA);
 
     const Bytes& salt = group[0].salt;
     uint64_t blob_len = group[0].blob_len;
     Keys keys = derive_keys(salt, c1, c2);
     GF gf(keys.poly);
+    const Bytes aad = make_aad(salt, blob_len);
+    const size_t chunks = group[0].data.size();
+    const size_t M = group.size();
 
-    std::vector<Bytes> matrix(K_DATA, Bytes(K_DATA));
-    for (int i = 0; i < K_DATA; i++) {
-        unsigned char x = keys.points[group[i].index], p = 1;
-        for (int j = 0; j < K_DATA; j++) { matrix[i][j] = p; p = gf.mul(p, x); }
-    }
-    try { invert_matrix(gf, matrix, K_DATA); } catch (...) { return -14; }
+    auto try_subset = [&](const std::vector<int>& sub, Bytes& plain_out) -> int {
+        std::vector<Bytes> matrix(K_DATA, Bytes(K_DATA));
+        for (int i = 0; i < K_DATA; i++) {
+            unsigned char x = keys.points[group[sub[i]].index], p = 1;
+            for (int j = 0; j < K_DATA; j++) { matrix[i][j] = p; p = gf.mul(p, x); }
+        }
+        try { invert_matrix(gf, matrix, K_DATA); } catch (...) { return -14; }
 
-    size_t chunks = group[0].data.size();
-    Bytes padded(chunks * K_DATA);
-    for (size_t c = 0; c < chunks; c++) {
-        unsigned char y[K_DATA];
-        for (int i = 0; i < K_DATA; i++) y[i] = group[i].data[c];
-        for (int r = 0; r < K_DATA; r++) {
-            unsigned char v = 0;
-            for (int col = 0; col < K_DATA; col++) v ^= gf.mul(matrix[r][col], y[col]);
-            padded[c * K_DATA + r] = v;
+        Bytes padded(chunks * K_DATA);
+        ScopedCleanse cleanse_padded{padded};
+        for (size_t c = 0; c < chunks; c++) {
+            unsigned char y[K_DATA];
+            for (int i = 0; i < K_DATA; i++) y[i] = group[sub[i]].data[c];
+            for (int r = 0; r < K_DATA; r++) {
+                unsigned char v = 0;
+                for (int col = 0; col < K_DATA; col++) v ^= gf.mul(matrix[r][col], y[col]);
+                padded[c * K_DATA + r] = v;
+            }
+        }
+        padded.resize(blob_len);
+        try {
+            plain_out = gcm_decrypt(padded, keys.aes_key, aad);
+            return 0;
+        } catch (...) {
+            return -11;
+        }
+    };
+
+    // Fast path: try the first K_DATA intact shards.
+    Bytes plain;
+    ScopedCleanse cleanse_plain{plain};
+    std::vector<int> first_sub(K_DATA);
+    for (int i = 0; i < K_DATA; i++) first_sub[i] = i;
+    int rc = try_subset(first_sub, plain);
+
+    // Byzantine CRC32 shard recovery: if > K_DATA shards exist and one of the first K_DATA had its
+    // data AND CRC32 maliciously altered, probe alternate K_DATA-subsets using fast polynomial
+    // consistency on the leading chunks (instant rejection on wrong key) before full RS+GCM decode.
+    if (rc != 0 && M > (size_t)K_DATA) {
+        std::vector<bool> mask(M, false);
+        std::fill(mask.begin(), mask.begin() + K_DATA, true);
+        size_t check_chunks = std::min<size_t>(chunks, 8);
+        size_t full_decode_budget = 64ULL * 1024ULL * 1024ULL;
+        size_t decoded_bytes = 0;
+        bool first_iter = true;
+
+        // Pass 1: subsets confirmed consistent by >= 1 extra shard on leading chunks (handles 1..3 Byzantine shards in O(us) on wrong key)
+        // Pass 2 (bounded): remaining subsets for small blobs (handles all 4 Byzantine shards when exactly 8 intact remain)
+        for (int pass = 0; pass < 2 && rc != 0; pass++) {
+            if (pass == 1 && blob_len > 2ULL * 1024ULL * 1024ULL) break;
+            std::fill(mask.begin(), mask.end(), false);
+            std::fill(mask.begin(), mask.begin() + K_DATA, true);
+            first_iter = true;
+            do {
+                if (first_iter) { first_iter = false; continue; }
+                std::vector<int> sub;
+                sub.reserve(K_DATA);
+                for (size_t idx = 0; idx < M; idx++) if (mask[idx]) sub.push_back((int)idx);
+
+                if (pass == 0) {
+                    std::vector<Bytes> matrix(K_DATA, Bytes(K_DATA));
+                    for (int i = 0; i < K_DATA; i++) {
+                        unsigned char x = keys.points[group[sub[i]].index], p = 1;
+                        for (int j = 0; j < K_DATA; j++) { matrix[i][j] = p; p = gf.mul(p, x); }
+                    }
+                    try { invert_matrix(gf, matrix, K_DATA); } catch (...) { continue; }
+                    bool agreed = false;
+                    for (size_t extra = 0; extra < M && !agreed; extra++) {
+                        if (mask[extra]) continue;
+                        unsigned char xe = keys.points[group[extra].index];
+                        unsigned char ve[K_DATA];
+                        unsigned char p = 1;
+                        for (int k = 0; k < K_DATA; k++) { ve[k] = p; p = gf.mul(p, xe); }
+                        bool all_match = true;
+                        for (size_t c = 0; c < check_chunks; c++) {
+                            unsigned char y[K_DATA];
+                            for (int i = 0; i < K_DATA; i++) y[i] = group[sub[i]].data[c];
+                            unsigned char pred = 0;
+                            for (int r = 0; r < K_DATA; r++) {
+                                unsigned char coeff = 0;
+                                for (int col = 0; col < K_DATA; col++) coeff ^= gf.mul(matrix[r][col], y[col]);
+                                pred ^= gf.mul(coeff, ve[r]);
+                            }
+                            if (pred != group[extra].data[c]) { all_match = false; break; }
+                        }
+                        if (all_match) agreed = true;
+                    }
+                    if (!agreed) continue;
+                } else {
+                    if (decoded_bytes + blob_len > full_decode_budget) break;
+                    decoded_bytes += (size_t)blob_len;
+                }
+
+                int sub_rc = try_subset(sub, plain);
+                if (sub_rc == 0) { rc = 0; break; }
+            } while (std::prev_permutation(mask.begin(), mask.end()));
         }
     }
-    padded.resize(blob_len);
-
-    Bytes plain;
-    try { plain = gcm_decrypt(padded, keys.aes_key, make_aad(salt, blob_len)); }
-    catch (...) { return -11; }   // wrong key OR tampered/corrupt data
+    if (rc != 0) return rc;   // wrong key OR tampered/corrupt data
 
     if (plain.size() < 8) return -12;
     uint64_t raw_len = get_be(plain.data(), 8);
     if (raw_len >= MAX_PAYLOAD) return -12;
-    Bytes raw((size_t)raw_len);
-    uLongf dest = (uLongf)raw_len;
-    if (uncompress(raw.data(), &dest, plain.data() + 8, (uLong)(plain.size() - 8)) != Z_OK || dest != raw_len) return -12;
 
-    std::ofstream out(P(out_file), std::ios::binary | std::ios::trunc);
-    if (!out.is_open()) return -13;
-    out.write((const char*)raw.data(), (std::streamsize)raw.size());
-    out.close();
-    if (!out) return -13;
-    restrict_perms(P(out_file), false);
+    // Stream zlib inflate directly to disk so large/bomb payloads never allocate raw_len in RAM.
+    PrivateFileWriter writer(out_file);
+    if (!writer.is_open()) return -13;
+
+    z_stream zs{};
+    zs.next_in = plain.data() + 8;
+    zs.avail_in = (uInt)(plain.size() - 8);
+    if (inflateInit(&zs) != Z_OK) return -12;
+    unsigned char chunk[65536];
+    uint64_t written = 0;
+    int zret = Z_OK;
+    while (true) {
+        zs.next_out = chunk;
+        zs.avail_out = sizeof(chunk);
+        zret = inflate(&zs, Z_NO_FLUSH);
+        size_t have = sizeof(chunk) - zs.avail_out;
+        if (have > 0) {
+            if (written + have > raw_len) {
+                inflateEnd(&zs);
+                OPENSSL_cleanse(chunk, sizeof(chunk));
+                return -12;
+            }
+            if (!writer.write_all(chunk, have)) {
+                inflateEnd(&zs);
+                OPENSSL_cleanse(chunk, sizeof(chunk));
+                return -13;
+            }
+            written += have;
+        }
+        if (zret == Z_STREAM_END) break;
+        if (zret != Z_OK) {
+            inflateEnd(&zs);
+            OPENSSL_cleanse(chunk, sizeof(chunk));
+            return -12;
+        }
+    }
+    uInt trailing = zs.avail_in;
+    inflateEnd(&zs);
+    OPENSSL_cleanse(chunk, sizeof(chunk));
+    if (written != raw_len || trailing != 0) return -12;
+    if (!writer.finish()) return -13;
     return 0;
 }
 
@@ -460,4 +695,276 @@ ANSX_API int unshatter_engine(const char* shard_dir, const char* out_file, const
     try {
         return do_unshatter(shard_dir, out_file, key ? key : "", second_factor ? second_factor : "");
     } catch (...) { return -99; }
+}
+
+// ─── NIST FIPS 203 ML-KEM-768 Post-Quantum KEM (OpenSSL >= 3.5) ──────────────
+// Raw key/ciphertext sizes fixed by FIPS 203: pub=1184, priv=2400, ct=1088, ss=32.
+ANSX_API int ansx_pq_available() {
+#if OPENSSL_VERSION_NUMBER >= 0x30500000L
+    EVP_PKEY* test = EVP_PKEY_Q_keygen(nullptr, nullptr, "ML-KEM-768");
+    if (!test) return 0;
+    EVP_PKEY_free(test);
+    return 1;
+#else
+    return 0;
+#endif
+}
+
+ANSX_API int ansx_mlkem768_keygen(unsigned char* pub_out, unsigned char* priv_out) {
+#if OPENSSL_VERSION_NUMBER >= 0x30500000L
+    if (!pub_out || !priv_out) return -1;
+    EVP_PKEY* kp = EVP_PKEY_Q_keygen(nullptr, nullptr, "ML-KEM-768");
+    if (!kp) return -2;
+    size_t publen = 1184, privlen = 2400;
+    bool ok = (EVP_PKEY_get_raw_public_key(kp, pub_out, &publen) == 1 && publen == 1184 &&
+               EVP_PKEY_get_raw_private_key(kp, priv_out, &privlen) == 1 && privlen == 2400);
+    EVP_PKEY_free(kp);
+    if (!ok) {
+        OPENSSL_cleanse(priv_out, 2400);
+        return -3;
+    }
+    return 0;
+#else
+    (void)pub_out; (void)priv_out;
+    return -99;
+#endif
+}
+
+ANSX_API int ansx_mlkem768_encaps(const unsigned char* pub, unsigned char* ct_out, unsigned char* ss_out) {
+#if OPENSSL_VERSION_NUMBER >= 0x30500000L
+    if (!pub || !ct_out || !ss_out) return -1;
+    EVP_PKEY* pk = EVP_PKEY_new_raw_public_key_ex(nullptr, "ML-KEM-768", nullptr, pub, 1184);
+    if (!pk) return -2;
+    EVP_PKEY_CTX* ctx = EVP_PKEY_CTX_new_from_pkey(nullptr, pk, nullptr);
+    size_t ctlen = 1088, sslen = 32;
+    bool ok = ctx &&
+        EVP_PKEY_encapsulate_init(ctx, nullptr) == 1 &&
+        EVP_PKEY_encapsulate(ctx, ct_out, &ctlen, ss_out, &sslen) == 1 &&
+        ctlen == 1088 && sslen == 32;
+    if (ctx) EVP_PKEY_CTX_free(ctx);
+    EVP_PKEY_free(pk);
+    if (!ok) {
+        OPENSSL_cleanse(ss_out, 32);
+        return -3;
+    }
+    return 0;
+#else
+    (void)pub; (void)ct_out; (void)ss_out;
+    return -99;
+#endif
+}
+
+ANSX_API int ansx_mlkem768_decaps(const unsigned char* priv, const unsigned char* ct, unsigned char* ss_out) {
+#if OPENSSL_VERSION_NUMBER >= 0x30500000L
+    if (!priv || !ct || !ss_out) return -1;
+    EVP_PKEY* sk = EVP_PKEY_new_raw_private_key_ex(nullptr, "ML-KEM-768", nullptr, priv, 2400);
+    if (!sk) return -2;
+    EVP_PKEY_CTX* ctx = EVP_PKEY_CTX_new_from_pkey(nullptr, sk, nullptr);
+    size_t sslen = 32;
+    bool ok = ctx &&
+        EVP_PKEY_decapsulate_init(ctx, nullptr) == 1 &&
+        EVP_PKEY_decapsulate(ctx, ss_out, &sslen, ct, 1088) == 1 &&
+        sslen == 32;
+    if (ctx) EVP_PKEY_CTX_free(ctx);
+    EVP_PKEY_free(sk);
+    if (!ok) {
+        OPENSSL_cleanse(ss_out, 32);
+        return -3;
+    }
+    return 0;
+#else
+    (void)priv; (void)ct; (void)ss_out;
+    return -99;
+#endif
+}
+
+// ─── NIST FIPS 204 ML-DSA-65 Post-Quantum Signatures (OpenSSL >= 3.5) ────────
+// Raw sizes fixed by FIPS 204: pub=1952, priv=4032, sig=3309.
+ANSX_API int ansx_pq_sig_available() {
+#if OPENSSL_VERSION_NUMBER >= 0x30500000L
+    EVP_PKEY* test = EVP_PKEY_Q_keygen(nullptr, nullptr, "ML-DSA-65");
+    if (!test) return 0;
+    EVP_PKEY_free(test);
+    return 1;
+#else
+    return 0;
+#endif
+}
+
+ANSX_API int ansx_mldsa65_keygen(unsigned char* pub_out, unsigned char* priv_out) {
+#if OPENSSL_VERSION_NUMBER >= 0x30500000L
+    if (!pub_out || !priv_out) return -1;
+    EVP_PKEY* kp = EVP_PKEY_Q_keygen(nullptr, nullptr, "ML-DSA-65");
+    if (!kp) return -2;
+    size_t publen = 1952, privlen = 4032;
+    bool ok = (EVP_PKEY_get_raw_public_key(kp, pub_out, &publen) == 1 && publen == 1952 &&
+               EVP_PKEY_get_raw_private_key(kp, priv_out, &privlen) == 1 && privlen == 4032);
+    EVP_PKEY_free(kp);
+    if (!ok) {
+        OPENSSL_cleanse(priv_out, 4032);
+        return -3;
+    }
+    return 0;
+#else
+    (void)pub_out; (void)priv_out;
+    return -99;
+#endif
+}
+
+ANSX_API int ansx_mldsa65_sign(const unsigned char* priv, const unsigned char* msg, size_t msg_len,
+                               unsigned char* sig_out, size_t* sig_len_out) {
+#if OPENSSL_VERSION_NUMBER >= 0x30500000L
+    if (!priv || !sig_out || !sig_len_out || (!msg && msg_len > 0)) return -1;
+    EVP_PKEY* sk = EVP_PKEY_new_raw_private_key_ex(nullptr, "ML-DSA-65", nullptr, priv, 4032);
+    if (!sk) return -2;
+    EVP_MD_CTX* ctx = EVP_MD_CTX_new();
+    size_t siglen = *sig_len_out;
+    bool ok = ctx &&
+        EVP_DigestSignInit_ex(ctx, nullptr, nullptr, nullptr, nullptr, sk, nullptr) == 1 &&
+        EVP_DigestSign(ctx, sig_out, &siglen, msg, msg_len) == 1;
+    if (ctx) EVP_MD_CTX_free(ctx);
+    EVP_PKEY_free(sk);
+    if (!ok) {
+        OPENSSL_cleanse(sig_out, *sig_len_out);
+        return -3;
+    }
+    *sig_len_out = siglen;
+    return 0;
+#else
+    (void)priv; (void)msg; (void)msg_len; (void)sig_out; (void)sig_len_out;
+    return -99;
+#endif
+}
+
+ANSX_API int ansx_mldsa65_verify(const unsigned char* pub, const unsigned char* msg, size_t msg_len,
+                                 const unsigned char* sig, size_t sig_len) {
+#if OPENSSL_VERSION_NUMBER >= 0x30500000L
+    if (!pub || !sig || sig_len == 0 || (!msg && msg_len > 0)) return -1;
+    EVP_PKEY* pk = EVP_PKEY_new_raw_public_key_ex(nullptr, "ML-DSA-65", nullptr, pub, 1952);
+    if (!pk) return -2;
+    EVP_MD_CTX* ctx = EVP_MD_CTX_new();
+    int verified = (ctx &&
+        EVP_DigestVerifyInit_ex(ctx, nullptr, nullptr, nullptr, nullptr, pk, nullptr) == 1 &&
+        EVP_DigestVerify(ctx, sig, sig_len, msg, msg_len) == 1) ? 1 : 0;
+    if (ctx) EVP_MD_CTX_free(ctx);
+    EVP_PKEY_free(pk);
+    return verified;
+#else
+    (void)pub; (void)msg; (void)msg_len; (void)sig; (void)sig_len;
+    return -99;
+#endif
+}
+
+// ─── Native mlock()/VirtualLock()-Backed Key Custody & Secure Zeroization ────
+#include <map>
+#include <mutex>
+#if defined(_WIN32)
+#  ifndef WIN32_LEAN_AND_MEAN
+#    define WIN32_LEAN_AND_MEAN
+#  endif
+#  include <windows.h>
+#else
+#  include <sys/mman.h>
+#endif
+
+namespace {
+struct LockedSecret {
+    unsigned char* ptr = nullptr;
+    size_t len = 0;
+    bool locked = false;
+
+    LockedSecret() = default;
+    LockedSecret(const unsigned char* src, size_t n) : len(n) {
+        if (n == 0) return;
+        ptr = new unsigned char[n];
+        std::memcpy(ptr, src, n);
+#if defined(_WIN32)
+        locked = (VirtualLock(ptr, n) != 0);
+#else
+        locked = (mlock(ptr, n) == 0);
+#endif
+    }
+    LockedSecret(const LockedSecret&) = delete;
+    LockedSecret& operator=(const LockedSecret&) = delete;
+    LockedSecret(LockedSecret&& o) noexcept : ptr(o.ptr), len(o.len), locked(o.locked) {
+        o.ptr = nullptr; o.len = 0; o.locked = false;
+    }
+    LockedSecret& operator=(LockedSecret&& o) noexcept {
+        if (this != &o) {
+            clear();
+            ptr = o.ptr; len = o.len; locked = o.locked;
+            o.ptr = nullptr; o.len = 0; o.locked = false;
+        }
+        return *this;
+    }
+    void clear() {
+        if (ptr) {
+            OPENSSL_cleanse(ptr, len);
+#if defined(_WIN32)
+            if (locked) VirtualUnlock(ptr, len);
+#else
+            if (locked) munlock(ptr, len);
+#endif
+            delete[] ptr;
+            ptr = nullptr;
+            len = 0;
+            locked = false;
+        }
+    }
+    ~LockedSecret() { clear(); }
+};
+
+std::mutex g_kv_mu;
+std::map<std::string, LockedSecret> g_kv_store;
+}  // namespace
+
+ANSX_API void ansx_secure_wipe(void* buf, size_t len) {
+    if (buf && len > 0) OPENSSL_cleanse(buf, len);
+}
+
+ANSX_API int ansx_kv_store(const char* slot, const unsigned char* data, size_t len) {
+    if (!slot || (!data && len > 0) || len > (1U << 20)) return -1;
+    try {
+        std::lock_guard<std::mutex> lk(g_kv_mu);
+        LockedSecret sec(data, len);
+        int is_locked = sec.locked ? 1 : 0;
+        g_kv_store[std::string(slot)] = std::move(sec);
+        return is_locked;
+    } catch (...) {
+        return -99;
+    }
+}
+
+ANSX_API int ansx_kv_size(const char* slot) {
+    if (!slot) return -1;
+    std::lock_guard<std::mutex> lk(g_kv_mu);
+    auto it = g_kv_store.find(std::string(slot));
+    if (it == g_kv_store.end()) return -1;
+    return (int)it->second.len;
+}
+
+ANSX_API int ansx_kv_read(const char* slot, unsigned char* out, size_t max_len) {
+    if (!slot || !out) return -1;
+    std::lock_guard<std::mutex> lk(g_kv_mu);
+    auto it = g_kv_store.find(std::string(slot));
+    if (it == g_kv_store.end()) return -1;
+    if (it->second.len > max_len) return -2;
+    if (it->second.len > 0) std::memcpy(out, it->second.ptr, it->second.len);
+    return (int)it->second.len;
+}
+
+ANSX_API void ansx_kv_wipe(const char* slot) {
+    if (!slot) return;
+    std::lock_guard<std::mutex> lk(g_kv_mu);
+    auto it = g_kv_store.find(std::string(slot));
+    if (it != g_kv_store.end()) {
+        it->second.clear();
+        g_kv_store.erase(it);
+    }
+}
+
+ANSX_API void ansx_kv_wipe_all() {
+    std::lock_guard<std::mutex> lk(g_kv_mu);
+    for (auto& kv : g_kv_store) kv.second.clear();
+    g_kv_store.clear();
 }

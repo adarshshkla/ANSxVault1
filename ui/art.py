@@ -15,7 +15,7 @@ import math
 import os
 import re
 import time
-import xml.etree.ElementTree as ET
+import defusedxml.ElementTree as ET
 from typing import Optional
 
 from PyQt6.QtCore import QByteArray, QRectF, QSize, Qt, QTimer

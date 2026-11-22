@@ -401,3 +401,110 @@ class StorageDialog(QDialog):
 
     def target(self) -> Optional[dict]:
         return self._result
+
+
+def ask_passphrase(parent, title: str, text: str, ok: str = "Continue", danger: bool = False) -> Optional[str]:
+    """Prompt for the operator's current passphrase (masked with reveal toggle). Returns None if cancelled."""
+    dlg = QDialog(parent)
+    dlg.setWindowTitle(title)
+    dlg.setModal(True)
+    dlg.setMinimumWidth(440)
+    lay = QVBoxLayout(dlg)
+    lay.setContentsMargins(24, 24, 24, 20)
+    lay.setSpacing(14)
+    head = QHBoxLayout()
+    head.setSpacing(14)
+    head.addWidget(IconBadge("key", "danger" if danger else "primary", 44), 0, Qt.AlignmentFlag.AlignTop)
+    col = QVBoxLayout()
+    col.addWidget(label(title, "h2"))
+    col.addWidget(label(text, "body"))
+    head.addLayout(col, 1)
+    lay.addLayout(head)
+
+    pw = QLineEdit()
+    pw.setEchoMode(QLineEdit.EchoMode.Password)
+    pw.setPlaceholderText("Enter your current passphrase")
+    add_reveal_toggle(pw)
+    lay.addWidget(pw)
+
+    row = QHBoxLayout()
+    row.addStretch()
+    no = Button("Cancel", "secondary")
+    yes = Button(ok, "danger" if danger else "primary")
+    yes.setEnabled(False)
+    pw.textChanged.connect(lambda t: yes.setEnabled(bool(t)))
+    no.clicked.connect(dlg.reject)
+    yes.clicked.connect(dlg.accept)
+    pw.returnPressed.connect(lambda: yes.isEnabled() and dlg.accept())
+    row.addWidget(no)
+    row.addWidget(yes)
+    lay.addLayout(row)
+    pw.setFocus()
+    if dlg.exec() != QDialog.DialogCode.Accepted:
+        return None
+    return pw.text()
+
+
+def ask_revoke_mode(parent, operator_name: str, online: bool = True) -> Optional[tuple[str, str]]:
+    """
+    Ask whether to revoke the current account on the relay or use an offline `.ansx_revoke` certificate file.
+    Returns ("current", ""), ("cert", path), or None if cancelled.
+    """
+    from PyQt6.QtWidgets import QFileDialog
+    dlg = QDialog(parent)
+    dlg.setWindowTitle("Revoke account on relay")
+    dlg.setModal(True)
+    dlg.setMinimumWidth(480)
+    lay = QVBoxLayout(dlg)
+    lay.setContentsMargins(24, 24, 24, 20)
+    lay.setSpacing(14)
+    head = QHBoxLayout()
+    head.setSpacing(14)
+    head.addWidget(IconBadge("alert", "danger", 44), 0, Qt.AlignmentFlag.AlignTop)
+    col = QVBoxLayout()
+    col.addWidget(label("Emergency account revocation", "h2"))
+    col.addWidget(label(
+        "Revoking an identity on the relay is PERMANENT. Other users will immediately refuse to send files "
+        "to this identity, and the name cannot be reused on this relay.", "body"))
+    head.addLayout(col, 1)
+    lay.addLayout(head)
+
+    choice: list[Optional[tuple[str, str]]] = [None]
+
+    def pick_current():
+        if confirm(dlg, f"Permanently revoke '{operator_name}'?",
+                   f"'{operator_name}' will be permanently marked REVOKED on the relay. "
+                   "Only do this if your keys/device were compromised or you are retiring this identity.",
+                   ok="Yes, revoke permanently", danger=True):
+            choice[0] = ("current", "")
+            dlg.accept()
+
+    def pick_cert():
+        path, _ = QFileDialog.getOpenFileName(
+            dlg, "Choose a revocation certificate", "", "Revocation certificates (*.ansx_revoke *.json);;All files (*)"
+        )
+        if not path:
+            return
+        if confirm(dlg, "Use this revocation certificate?",
+                   f"Submit '{path}' to the relay to permanently revoke the identity named inside it?",
+                   ok="Submit revocation", danger=True):
+            choice[0] = ("cert", path)
+            dlg.accept()
+
+    cur_btn = Button(f"Revoke current account ({operator_name})", "danger", "alert")
+    cur_btn.setEnabled(bool(operator_name) and online)
+    if not online:
+        cur_btn.setToolTip("Connect to the relay first to revoke the current account directly.")
+    cur_btn.clicked.connect(pick_current)
+    cert_btn = Button("Revoke using an offline .ansx_revoke certificate…", "secondary", "shield")
+    cert_btn.clicked.connect(pick_cert)
+    lay.addWidget(cur_btn)
+    lay.addWidget(cert_btn)
+
+    row = QHBoxLayout()
+    row.addStretch()
+    cancel = Button("Cancel", "ghost")
+    cancel.clicked.connect(dlg.reject)
+    row.addWidget(cancel)
+    lay.addLayout(row)
+    return choice[0] if dlg.exec() == QDialog.DialogCode.Accepted else None

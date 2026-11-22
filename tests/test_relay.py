@@ -74,7 +74,11 @@ def test_registration_needs_proof_of_possession_and_names_are_immutable(server, 
     # ... nor a bad name / weak key
     with pytest.raises(RelayError):
         RelayClient(url, "../x", priv_e, retries=0).register(pub_e)
-    assert "alice" in RelayClient(url).users()
+    # /v1/identity/users requires authentication (prevents anonymous user enumeration)
+    with pytest.raises(RelayError) as unauth_err:
+        RelayClient(url, retries=0).users()
+    assert unauth_err.value.status == 401
+    assert "alice" in users["alice"][0].users()
     r = RelayClient(url).resolve("bob")
     assert r["public_key"] == users["bob"][2] and len(r["fingerprint"].split()) == 8
 

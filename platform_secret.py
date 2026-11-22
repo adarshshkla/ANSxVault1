@@ -50,7 +50,11 @@ def _from_keyring() -> Optional[bytes]:
         if not val:
             val = base64.b64encode(secrets.token_bytes(32)).decode()
             keyring.set_password(_SERVICE, _ACCOUNT, val)
-        return base64.b64decode(val)
+        raw = base64.b64decode(val, validate=True)
+        if len(raw) != 32:
+            logger.error("[PlatformSecret] Keyring secret has unexpected length (%d bytes); rejecting.", len(raw))
+            return None
+        return raw
     except Exception as exc:
         logger.info("[PlatformSecret] keyring unavailable: %s", exc)
         return None
@@ -90,7 +94,10 @@ def _from_file() -> bytes:
     path = os.path.join(BASE_DIR, "platform.secret")
     if os.path.exists(path):
         with open(path, "rb") as f:
-            return base64.b64decode(f.read())
+            raw = base64.b64decode(f.read().strip(), validate=True)
+        if len(raw) != 32:
+            raise RuntimeError(f"Corrupted platform.secret ({len(raw)} bytes; expected 32).")
+        return raw
     data = secrets.token_bytes(32)
     fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, stat.S_IRUSR | stat.S_IWUSR)
     with os.fdopen(fd, "wb") as f:

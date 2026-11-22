@@ -102,38 +102,69 @@ void cmdUid(const char *arg) {
   }
 }
 
+void secureWipe(void *ptr, size_t n) {
+  volatile uint8_t *p = (volatile uint8_t *)ptr;
+  while (n--) *p++ = 0;
+}
+
 void cmdRead(const char *arg) {
   uint8_t want[4], key[6], data[16];
   const char *p = parseHex(arg, want, 4);
-  if (!p || *p != ':' || !(p = parseHex(p + 1, key, 6)) || *p) { Serial.println(F("ERROR: Bad command")); return; }
+  if (!p || *p != ':' || !(p = parseHex(p + 1, key, 6)) || *p) {
+    secureWipe(key, sizeof(key));
+    Serial.println(F("ERROR: Bad command"));
+    return;
+  }
   char which = openSector(want, key);
+  secureWipe(key, sizeof(key));
   if (!which) return;
-  if (!nfc.mifareclassic_ReadDataBlock(DATA_BLOCK, data)) { Serial.println(F("ERROR: Block Read Failed")); return; }
+  if (!nfc.mifareclassic_ReadDataBlock(DATA_BLOCK, data)) {
+    secureWipe(data, sizeof(data));
+    Serial.println(F("ERROR: Block Read Failed"));
+    return;
+  }
   Serial.print(F("DATA:"));
   Serial.print(which);
   Serial.print(':');
   printHex(data, 16);
   Serial.println();
+  secureWipe(data, sizeof(data));
 }
 
 void cmdWrite(const char *arg) {
   uint8_t want[4], key[6], data[16], trailer[16];
   const char *p = parseHex(arg, want, 4);
   if (!p || *p != ':' || !(p = parseHex(p + 1, key, 6)) || *p != ':' || !(p = parseHex(p + 1, data, 16)) || *p) {
+    secureWipe(key, sizeof(key));
+    secureWipe(data, sizeof(data));
     Serial.println(F("ERROR: Bad command"));
     return;
   }
-  if (!openSector(want, key)) return;
-  if (!nfc.mifareclassic_WriteDataBlock(DATA_BLOCK, data)) { Serial.println(F("ERROR: Write Failed")); return; }
+  if (!openSector(want, key)) {
+    secureWipe(key, sizeof(key));
+    secureWipe(data, sizeof(data));
+    return;
+  }
+  if (!nfc.mifareclassic_WriteDataBlock(DATA_BLOCK, data)) {
+    secureWipe(key, sizeof(key));
+    secureWipe(data, sizeof(data));
+    Serial.println(F("ERROR: Write Failed"));
+    return;
+  }
   // Lock the sector with the card's own key (A and B). Factory access bits, so only the keys change.
   memcpy(trailer, key, 6);
   memcpy(trailer + 6, ACCESS_BITS, 4);
   memcpy(trailer + 10, key, 6);
-  if (!nfc.mifareclassic_WriteDataBlock(TRAILER_BLOCK, trailer)) { Serial.println(F("ERROR: Key Write Failed")); return; }
+  bool ok = nfc.mifareclassic_WriteDataBlock(TRAILER_BLOCK, trailer);
+  secureWipe(key, sizeof(key));
+  secureWipe(data, sizeof(data));
+  secureWipe(trailer, sizeof(trailer));
+  if (!ok) { Serial.println(F("ERROR: Key Write Failed")); return; }
   Serial.println(F("SUCCESS: Written"));
 }
 
-// ── protocol v1 (older apps): factory key, waits for a card indefinitely ────────────────────────
+// Protocol v1 (factory key, blocking waits) is disabled by default; define ANSX_ALLOW_LEGACY_V1 to re-enable.
+#ifdef ANSX_ALLOW_LEGACY_V1
 void legacyRead() {
   Serial.println(F("WAITING_FOR_CARD"));
   uint8_t data[16];
@@ -163,22 +194,45 @@ void legacyWrite(const char *hex) {
   if (nfc.mifareclassic_WriteDataBlock(DATA_BLOCK, data)) Serial.println(F("SUCCESS: Written"));
   else Serial.println(F("ERROR: Write Failed"));
 }
+#endif
 
 // ── main loop ───────────────────────────────────────────────────────────────────────────────────
 void loop() {
   if (!Serial.available()) return;
-  size_t n = Serial.readBytesUntil('\n', line, sizeof(line) - 1);
+  size_t n = 0;
+  bool overflow = false;
+  unsigned long start = millis();
+  while ((unsigned long)(millis() - start) < 200UL) {
+    if (!Serial.available()) {
+      delay(1);
+      continue;
+    }
+    int c = Serial.read();
+    if (c < 0) break;
+    if (c == '\n') break;
+    if (c == '\r') continue;
+    if (n < sizeof(line) - 1) {
+      line[n++] = (char)c;
+    } else {
+      overflow = true;
+    }
+  }
   line[n] = '\0';
-  while (n && (line[n - 1] == '\r' || line[n - 1] == ' ')) line[--n] = '\0';
+  if (overflow) {
+    secureWipe(line, sizeof(line));
+    Serial.println(F("ERROR: Line too long"));
+    return;
+  }
+  while (n && line[n - 1] == ' ') line[--n] = '\0';
 
   if (strcmp(line, "VERSION") == 0) Serial.println(F("ANSX_READER 2"));
   else if (strncmp(line, "UID:", 4) == 0) cmdUid(line + 4);
   else if (strncmp(line, "READ:", 5) == 0) cmdRead(line + 5);
+  else if (strncmp(line, "WRITE:", 6) == 0 && strlen(line + 6) == 8 + 1 + 12 + 1 + 32 && line[14] == ':') cmdWrite(line + 6);
+#ifdef ANSX_ALLOW_LEGACY_V1
   else if (strcmp(line, "READ") == 0) legacyRead();
-  else if (strncmp(line, "WRITE:", 6) == 0) {
-    // v2 is WRITE:<8 hex>:<12 hex>:<32 hex>; v1 is WRITE:<32 hex>
-    if (strlen(line + 6) == 8 + 1 + 12 + 1 + 32 && line[14] == ':') cmdWrite(line + 6);
-    else legacyWrite(line + 6);
-  }
+  else if (strncmp(line, "WRITE:", 6) == 0) legacyWrite(line + 6);
+#endif
   else if (n) Serial.println(F("ERROR: Unknown command"));
+  secureWipe(line, sizeof(line));
 }

@@ -3,23 +3,17 @@ import sys
 import tempfile
 
 # Isolate every test run from the developer's real ~/.ansx_vault and OS keychain.
-_REAL_HOME = os.path.expanduser("~")
-os.environ.setdefault("SOLCX_BINARY_PATH", os.path.join(_REAL_HOME, ".solcx"))   # keep the cached compiler
 _TMP = tempfile.mkdtemp(prefix="ansx_test_")
 os.environ["ANSX_VAULT_HOME"] = _TMP
 os.environ["HOME"] = _TMP            # code that uses ~/.ansx_vault must not touch the real profile
 os.environ["USERPROFILE"] = _TMP
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 os.environ["ANSX_PLATFORM_SECRET_BACKEND"] = "file"
+# No test may reach a real relay. With no saved setting, the app falls back to the relay address in this project's
+# default_config.json (the developer's live relay), and test identities ended up registered there. A closed local
+# port instead; tests that need a relay start one (live_relay) and set its address, which takes priority.
+os.environ["ANSX_RELAY_URL"] = "http://127.0.0.1:9"
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
-
-# No test may use the real local network. The app's peer discovery would announce every test identity to each
-# A.N.Sx Vault on this Wi-Fi (a copy running on this very computer included, which saves them as contacts), and
-# while a test held the port, the real app could not listen on it.
-import web3_bridge  # noqa: E402
-
-web3_bridge._LAN.start_listener = lambda: None
-web3_bridge._LAN.announce = lambda *_args, **_kwargs: None
 
 
 # ── shared: a real relay on a local port for integration tests ───────────────────────────────────

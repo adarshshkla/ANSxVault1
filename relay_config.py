@@ -27,17 +27,34 @@ def save_config(**updates) -> None:
     cfg = load_config()
     cfg.update(updates)
     os.makedirs(paths.vault_home(), mode=0o700, exist_ok=True)
-    tmp = paths.config_file() + ".tmp"
-    with open(tmp, "w") as f:
-        json.dump(cfg, f, indent=2)
-    os.replace(tmp, paths.config_file())
+    tmp = f"{paths.config_file()}.tmp.{os.urandom(6).hex()}"
+    try:
+        fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+        with os.fdopen(fd, "w") as f:
+            json.dump(cfg, f, indent=2)
+        os.replace(tmp, paths.config_file())
+    finally:
+        if os.path.lexists(tmp):
+            try:
+                os.unlink(tmp)
+            except OSError:
+                pass
 
 
 def normalize(url: str) -> str:
     url = (url or "").strip().rstrip("/")
+    if any(ch.isspace() or ord(ch) < 32 for ch in url):
+        raise ValueError("Relay address cannot contain whitespace or control characters.")
     parsed = urlparse(url)
     if parsed.scheme not in ("http", "https") or not parsed.netloc:
         raise ValueError("Enter a full address such as https://relay.example.com")
+    if parsed.username or parsed.password:
+        raise ValueError("Relay address cannot contain embedded credentials.")
+    if parsed.query or parsed.fragment:
+        raise ValueError("Relay address cannot contain a query string or fragment.")
+    host = (parsed.hostname or "").lower()
+    if parsed.scheme == "http" and host not in ("127.0.0.1", "localhost", "::1") and os.environ.get("ANSX_ALLOW_INSECURE_RELAY") != "1":
+        raise ValueError("Remote relay addresses must use https:// (http:// is allowed only for localhost).")
     return url
 
 
@@ -59,10 +76,17 @@ def get_relay_url() -> str:
     """Priority: changed in Settings this session > $ANSX_RELAY_URL > saved by the user > shipped with the app > local dev."""
     if _override:
         return _override
-    env = os.environ.get("ANSX_RELAY_URL", "").strip()
-    if env:
-        return env.rstrip("/")
-    return (load_config().get("relay_url") or bundled_default() or DEFAULT_RELAY).rstrip("/")
+    for candidate in (
+        os.environ.get("ANSX_RELAY_URL", "").strip(),
+        load_config().get("relay_url") or "",
+        bundled_default(),
+    ):
+        if candidate:
+            try:
+                return normalize(candidate)
+            except ValueError as exc:
+                logger.warning("Ignoring unsafe relay URL %r: %s", candidate, exc)
+    return DEFAULT_RELAY
 
 
 def set_relay_url(url: str) -> str:

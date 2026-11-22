@@ -7,13 +7,19 @@ draft says something stronger, this file wins.
 
 ```
 file → zlib → AES-256-GCM → Reed-Solomon RS(12,8) over GF(2^8) → 12 self-describing shards
+manifest → Hybrid PQ Signature (RSA-PSS + NIST FIPS 204 ML-DSA-65)
+        → Bucketed Padding (power-of-2, >=4 KiB)
+        → Mode 4 Forward-Secret PQXDH (RSA-4096-OAEP + Ephemeral X25519 + Ephemeral ML-KEM-768 → HKDF → AES-256-GCM)
+        → PNG carrier
 ```
 
 | Layer | What it gives you |
 |---|---|
-| AES-256-GCM (`shatter_engine.cpp`) | Confidentiality **and** integrity. Wrong key or any tampering → `-11`, no output written. |
+| AES-256-GCM (`shatter_engine.cpp`) | Confidentiality **and** integrity. Wrong key or any tampering → `-11`, no output written. Streaming disk inflate rejects decompression bombs (`-12`) without OOM. Compiled with `-fstack-protector-strong -D_FORTIFY_SOURCE=2` and verified under ASan+UBSan fuzzing (`fuzz_unshatter.cpp`). |
 | Key = HKDF-SHA256(salt, C1 ‖ C2) | C1 = per-vault random 256-bit key (travels in the encrypted ghost map). C2 = optional second factor (unused for transfers, see below). **A key exists; it is derived, never stored on the shards.** |
 | RS(12,8) | Availability: any 8 of 12 shards rebuild the payload; corrupt shards are detected by CRC32 and skipped. |
+| Ghost Map Mode 4 & Mode 3 (`ghost_map.py`) | **Mode 4 (Forward-Secret PQXDH):** combines classical RSA-4096-OAEP + ephemeral X25519 + ephemeral NIST FIPS 203 `ML-KEM-768` using signed one-time prekeys that are permanently deleted after AEAD decryption succeeds. **Mode 3 (Hybrid PQ fallback):** static RSA-4096-OAEP + `ML-KEM-768`. Both use power-of-2 bucketed ciphertext padding (min 4 KiB) to hide exact manifest sizes. Falls back to Mode 2 for legacy peers; Mode 0 is disabled by default. |
+| Hybrid Post-Quantum Signatures (`vault_service.py`) | Every package signed with **RSA-PSS-SHA256 + NIST FIPS 204 `ML-DSA-65`** (OpenSSL 3.5+). Downgrade stripping of `ML-DSA-65` is rejected when a pinned contact has a PQ signing key. |
 | Keyed GF polynomial + evaluation points | The codec differs per vault (one of the 16 primitive polynomials of degree 8; keyed shard x-coordinates). **This is not a security boundary** — the ciphertext is what is protected. |
 
 Shard format v2 is self-describing (52-byte header: magic, version, index, K, N, salt, length, CRC32).
@@ -22,23 +28,25 @@ Shard format v2 is self-describing (52-byte header: magic, version, index, K, N,
 
 `sender ──HTTPS──▶ relay (mailbox) ◀──HTTPS── receiver`, with the relay seeing only ciphertext.
 
-1. **Directory.** Each user self-registers `name → RSA public key` on the relay, signing the request with the matching private key (proof of possession). Names are first-come and immutable; nobody can overwrite another user's key.
-2. **Every request is signed** (RSA-PSS/SHA-256 over method, path, timestamp, single-use nonce, body hash). Replayed, stale, forged or re-targeted requests are rejected.
-3. **Send.** The sender re-wraps the vault manifest for the receiver (RSA-OAEP + AES-GCM, inside a PNG), then uploads it in 256 KB chunks. Each chunk carries a SHA-256, the relay verifies the whole-file hash, and an interrupted upload **resumes** from the chunks the relay already has.
-4. **Consent.** The receiver's inbox shows sender, size and key status (*verified / unverified / KEY CHANGED*). Nothing is downloaded or opened until they accept; they can decline, which deletes it from the relay.
-5. **Receive.** Download uses HTTP Range (**resumable**), is checked against the hash the sender committed to, and only then is it acknowledged, which makes the relay delete the blob. The sender's app then shows *delivered*.
-6. **Housekeeping.** Blobs expire after 7 days (configurable), per-user quotas and rate limits apply, and finished transfers are purged after 30 days.
+1. **Directory, Signed Key Transparency, Rotation & Revocation.** Each user self-registers `name → RSA + ML-KEM-768 + ML-DSA-65 public keys` on the relay with proof of possession. Every registration, dual-signed key rotation (`/v1/identity/rotate`), and online/offline revocation (`/v1/identity/revoke`) is atomically appended to an **Ed25519-signed SHA-256 Key Transparency hash chain** (`/v1/transparency/head`, `/v1/transparency/log`). Clients verify the Signed Tree Head and pin checkpoints locally to detect rollbacks or history rewrites.
+2. **One-Time Prekeys (PQXDH) & Sealed Sender.** Clients upload batches of signed ephemeral `(X25519 + ML-KEM-768)` prekeys (`/v1/prekeys`), popped atomically once per transfer (`/v1/prekeys/{user}/claim`) for forward secrecy. Optional **Sealed Sender** delivery tokens (`/v1/delivery-token`, `/v1/transfers/sealed`) hide the sender's identity from the relay while preserving mandatory end-to-end sender signature verification inside the encrypted manifest.
+3. **Every authenticated request is signed** (RSA-PSS/SHA-256 over method, path, timestamp, single-use nonce, body hash). Replayed, stale, forged, revoked, or re-targeted requests are rejected.
+4. **Send.** The sender re-wraps the vault manifest for the receiver (Mode 4 PQXDH when a verified one-time prekey is claimed, else Mode 3 Hybrid PQ or Mode 2, stripping owner `cloud_refs` and signing with RSA-PSS + ML-DSA-65), then uploads it in 256 KB chunks with per-chunk and whole-file SHA-256 verification.
+5. **Consent & Receive.** Nothing is downloaded or opened until the receiver accepts. Unsigned relay packages are rejected before any shard download. Downloads use HTTP Range with strict declared byte caps and SHA-256 verification before acknowledgment deletes the blob.
+6. **Housekeeping & DoS Protection.** Blobs expire after 7 days (configurable), per-user quotas, global storage caps, per-(sender, recipient) pending caps, bounded request body streaming, and rate limits apply; finished transfers are purged after 30 days.
 
 Ghost maps may still be delivered out of band (USB, chat, e-mail); the Receive screen has an *Open a ghost map file…* button for that.
 
-**What a hostile relay can do:** learn who exchanges data with whom, when and how large; drop or delay messages; lie about who is registered (clients pin keys on first use and reject changes). **What it cannot do:** read contents, forge messages from a user, or swap the key of a contact you have already pinned.
+**What a hostile relay can do:** observe transfer timing (and sender/receiver unless Sealed Sender is used); drop or delay messages. **What it cannot do:** read contents, forge messages, decrypt past Mode 4 forward-secret transfers even after later key compromise, silently rewrite Key Transparency history past a client's pinned checkpoint, or swap a contact's pinned key.
 
-Shards themselves are stored on S3-compatible targets you configure (`cloud_dispatcher.py`); anything not uploaded travels inline in the ghost map and the UI says so. There are no simulated uploads. Every shard is SHA-256 checked on retrieval, downloads must be HTTPS, and manifest shard names are validated (no path traversal).
+Shards themselves are stored on S3-compatible targets you configure (`cloud_dispatcher.py`); anything not uploaded travels inline in the ghost map and the UI says so. There are no simulated uploads. Every shard is SHA-256 checked on retrieval, downloads must be HTTPS with DNS-rebinding IP pinning (blocking loopback, RFC 1918 private, link-local, and cloud metadata IPs), and manifest shard names are validated (no path traversal).
 
 ## Identity & login
 
-- Private keys (RSA-4096, Ethereum wallet) are stored **only AES-GCM-wrapped**. The wrap key derives from PBKDF2-SHA256 (600k) over `NFC seed ‖ (random salt ‖ platform secret)`. Without the right card **and** this machine's platform secret, the keys cannot be decrypted; a wrong card fails cryptographically, not just in the UI.
-- Decrypted keys live in memory only after a successful login and are dropped on lock/logout.
+- Private keys (RSA-4096, ML-KEM-768, ML-DSA-65, Ethereum wallet) are stored **only AES-256-GCM-wrapped** (`0600` file permissions). The wrap key derives from **Argon2id** (64 MiB memory cost, 3 iterations, 4 lanes) over `NFC seed / passphrase` with `random 32-byte salt ‖ platform secret`. One-time prekey private halves live in a separate AES-256-GCM-wrapped `{operator}.prekeys.enc` file and are burned permanently upon decryption.
+- Older v2 PBKDF2-SHA256 identities are transparently upgraded to Argon2id (and backfilled with `ML-KEM-768` + `ML-DSA-65` keys) on first successful login.
+- Unlocked keys are mirrored in native **`mlock()`-backed C++ memory** and wiped via **`OPENSSL_cleanse()`** on lock/logout (`SecurityCore.lock()`).
+- Offline emergency revocation certificates (`SecurityCore.generate_revocation_cert`) allow revoking a compromised identity even without holding the original key online.
 - Legacy plaintext identities are migrated (and encrypted) on the first successful login.
 - The geolocation lock and MAC-address binding were removed from all security decisions (spoofable, flaky, and locked users out when the IP lookup failed).
 
@@ -57,7 +65,7 @@ There is **no Secure Enclave integration** yet (Python cannot reach it without a
 ## Sign-in options and local privacy
 
 - **NFC card** (Arduino + PN532) or **passphrase** (min. 12 characters; no hardware needed). Passphrase mode is weaker against an attacker who
-  can guess phrases offline, but keys are still encrypted with PBKDF2 (600k iterations) plus this machine's protected secret. There is no recovery: losing the
+  can guess phrases offline, but keys are still encrypted with Argon2id (64 MiB memory-hard cost) plus this machine's protected secret. There is no recovery: losing the
   card/passphrase means the identity's files cannot be opened.
 - Several people can share one computer: each person's protected-file list is private to them.
 - The app **locks itself when idle** (default 10 minutes; configurable) and wipes decrypted keys from memory on lock.
@@ -88,6 +96,8 @@ If you do enable the contracts, redeploy them (`python3 deploy_contracts.py`, ne
 
 `~/.ansx_vault/storage_targets.json` (chmod 600) or `$ANSX_STORAGE_TARGETS`:
 
+Storage target `secret_key` credentials saved on disk are automatically encrypted at rest (`secret_key_enc`) using AES-256-GCM under a key derived from the platform secret (`platform_secret.py`), and plaintext legacy entries are migrated automatically on load.
+
 ```json
 [{"name": "aws-eu",  "bucket": "my-bucket", "region": "eu-west-1",
   "access_key": "…", "secret_key": "…"},
@@ -106,14 +116,17 @@ uvicorn relay.server:create_app --factory --port 8000   # or deploy relay/ (see 
 python main.py                                           # each user; set ANSX_RELAY_URL for a remote relay
 ```
 
-## Build & test
+## Build, test & reproducible security verification
 
 ```bash
-python build_engine.py       # builds the native engine for THIS OS (needs a C++17 compiler, OpenSSL 3, zlib)
+python3 build_engine.py       # builds the native engine for THIS OS (needs a C++17 compiler, OpenSSL 3.5+ for ML-KEM-768, zlib)
 pip install -r requirements-dev.txt
-python -m pytest tests -q    # engine, identity, ghost map, cloud, contracts (local EVM)
-pyinstaller ANSxVault.spec   # optional: one-folder app bundle for the current OS
+python3 -m pytest tests -q    # engine, identity, ghost map, cloud, relay, security fixes, contracts (local EVM)
+python3 security_verify.py    # reproducible cryptographic KATs, Key Transparency, Bandit SAST & pip-audit verification
+pyinstaller ANSxVault.spec    # optional: one-folder app bundle for the current OS
 ```
+
+See [docs/SECURITY_VERIFICATION.md](docs/SECURITY_VERIFICATION.md) for the formal academic security verification dossier and control matrix.
 
 ## Platform notes
 

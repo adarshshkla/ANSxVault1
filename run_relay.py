@@ -109,10 +109,13 @@ def install_hint() -> str:
 
 
 def wait_until_up(url: str, seconds: float = 45) -> bool:
+    if not url.startswith(("http://", "https://")):
+        return False
     end = time.time() + seconds
     while time.time() < end:
         try:
-            with urllib.request.urlopen(url + "/", timeout=4) as r:
+            # URL scheme strictly validated to http:// or https:// above.
+            with urllib.request.urlopen(url + "/", timeout=4) as r:  # nosec B310
                 if b"ANSX Relay" in r.read():
                     return True
         except Exception:
@@ -134,10 +137,14 @@ def resolve_via_public_dns(host: str) -> str:
     The address the internet sees, from public DNS (ignoring this computer's own resolver). Asks more than one: a
     resolver that looked the name up before it existed keeps answering "no such name" for a while.
     """
+    from urllib.parse import quote
     for server in PUBLIC_DNS:
         try:
-            req = urllib.request.Request(f"{server}?name={host}&type=A", headers={"accept": "application/dns-json"})
-            with urllib.request.urlopen(req, timeout=8) as r:
+            req = urllib.request.Request(
+                f"{server}?name={quote(host, safe='')}&type=A", headers={"accept": "application/dns-json"}
+            )
+            # Fixed HTTPS DNS-over-HTTPS endpoints from PUBLIC_DNS constant.
+            with urllib.request.urlopen(req, timeout=8) as r:  # nosec B310
                 for ans in json.loads(r.read()).get("Answer", []):
                     if ans.get("type") == 1:
                         return ans["data"]
@@ -210,34 +217,77 @@ class Tunnel:
 
 
 class TailscaleFunnel:
-    """Runs `tailscale funnel <port>` in the foreground (it stops when we do) and restarts it if it dies."""
+    """Runs `tailscale funnel <port>` in the foreground (it stops when we do) and restarts it if it dies or goes stale."""
 
-    def __init__(self, exe: str, port: int, url: str, on_up):
+    def __init__(self, exe: str, port: int, url: str, on_up, *,
+                 health_interval: float = 60.0, fail_threshold: int = 2, restart_delay: float = 5.0, probe=None):
         self.exe, self.port, self.url, self.on_up = exe, port, url, on_up
+        self.health_interval, self.fail_threshold = health_interval, fail_threshold
+        self.restart_delay = restart_delay
+        self._probe = probe or probe_public
         self.proc: subprocess.Popen | None = None
         self._stop = False
+        self._stop_ev = threading.Event()
 
     def start(self) -> None:
         threading.Thread(target=self._loop, daemon=True).start()
 
+    def _watch(self, proc: subprocess.Popen, done: threading.Event) -> None:
+        """Restart `tailscale funnel` if it silently stops answering from the public internet (e.g. after Wi-Fi/IP changes)."""
+        if self.health_interval <= 0:
+            return
+        fails = 0
+        while not self._stop_ev.wait(self.health_interval):
+            if done.is_set() or proc.poll() is not None:
+                return
+            ok = False
+            try:
+                ok = bool(self._probe(self.url))
+            except Exception:
+                ok = False
+            if done.is_set() or self._stop or proc.poll() is not None:
+                return
+            if ok:
+                fails = 0
+                continue
+            fails += 1
+            if fails >= self.fail_threshold:
+                print("\n[tailscale] funnel stopped answering from the internet; restarting…")
+                try:
+                    proc.terminate()
+                    proc.wait(timeout=5)
+                except subprocess.TimeoutExpired:
+                    proc.kill()
+                except OSError:
+                    pass
+                return
+
     def _loop(self) -> None:
         announced = False
         while not self._stop:
-            self.proc = subprocess.Popen([self.exe, "funnel", str(self.port)],
-                                         stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+            proc = subprocess.Popen([self.exe, "funnel", str(self.port)],
+                                    stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+            self.proc = proc
             if not announced:
                 announced = True
                 threading.Thread(target=self.on_up, args=(self.url,), daemon=True).start()
-            for line in self.proc.stdout:                     # shows e.g. the link to switch Funnel on
-                if line.strip():
-                    print(f"[tailscale] {line.rstrip()}")
+            done = threading.Event()
+            threading.Thread(target=self._watch, args=(proc, done), daemon=True).start()
+            try:
+                for line in proc.stdout:                     # shows e.g. the link to switch Funnel on
+                    if line.strip():
+                        print(f"[tailscale] {line.rstrip()}")
+            finally:
+                done.set()
+                proc.wait()
             if self._stop:
                 return
             print("\n[tailscale] funnel stopped unexpectedly; restarting in 5 s (the address stays the same)…")
-            time.sleep(5)
+            self._stop_ev.wait(self.restart_delay)
 
     def stop(self) -> None:
         self._stop = True
+        self._stop_ev.set()
         if self.proc and self.proc.poll() is None:
             self.proc.terminate()
 
@@ -314,7 +364,8 @@ def write_bundled_address(url: str, root: str = ROOT) -> None:
 # clicks "Allow" in a prompt: the relay would just hang at startup. From there, a copy of the few files the relay needs
 # (and its data) is installed in ~/Library/Application Support/ANSX Relay instead.
 _MAC_PROTECTED = ("Desktop", "Documents", "Downloads", os.path.join("Library", "Mobile Documents"))
-RELAY_FILES = ("run_relay.py", "relay_config.py", "paths.py")          # + the relay/ package
+RELAY_FILES = ("run_relay.py", "relay_config.py", "paths.py", "engine.py")   # + relay/ + native libshatter
+_NATIVE_LIBS = ("libshatter.dylib", "libshatter.so", "shatter.dll")
 
 
 def in_protected_folder(path: str) -> bool:
@@ -332,9 +383,15 @@ def login_home() -> str:
 def stage_for_login(args) -> tuple[str, str]:
     """Copy the relay out of a protected folder. Returns (script, data folder). Existing relay data is copied once."""
     app_dir, data_dir = os.path.join(login_home(), "app"), os.path.join(login_home(), "data")
-    os.makedirs(app_dir, exist_ok=True)
+    os.makedirs(app_dir, mode=0o700, exist_ok=True)
     for name in RELAY_FILES:
-        shutil.copy2(os.path.join(ROOT, name), os.path.join(app_dir, name))
+        src = os.path.join(ROOT, name)
+        if os.path.isfile(src):
+            shutil.copy2(src, os.path.join(app_dir, name))
+    for lib_name in _NATIVE_LIBS:
+        src = os.path.join(ROOT, lib_name)
+        if os.path.isfile(src):
+            shutil.copy2(src, os.path.join(app_dir, lib_name))
     pkg = os.path.join(app_dir, "relay")
     if os.path.isdir(pkg):
         shutil.rmtree(pkg)                                # always the current version of the server
@@ -344,7 +401,7 @@ def stage_for_login(args) -> tuple[str, str]:
         if os.path.isdir(src_data):
             shutil.copytree(src_data, data_dir)           # keep registered names and files waiting to be picked up
         else:
-            os.makedirs(data_dir)
+            os.makedirs(data_dir, mode=0o700)
     return os.path.join(app_dir, "run_relay.py"), data_dir
 
 
@@ -382,14 +439,26 @@ def launchd_plist(cmd: list[str], log: str, path_env: str) -> bytes:
     })
 
 
+def _systemd_escape(val: str) -> str:
+    if "\n" in val or "\r" in val:
+        raise ValueError("Invalid control character in systemd value.")
+    val = val.replace("\\", "\\\\").replace('"', '\\"').replace("%", "%%")
+    return f'"{val}"' if any(ch in val for ch in (" ", "\t", ";")) else val
+
+
 def systemd_unit(cmd: list[str], path_env: str) -> str:
-    quoted = " ".join(f'"{c}"' if " " in c else c for c in cmd)
+    quoted = " ".join(_systemd_escape(c) for c in cmd)
+    safe_root = _systemd_escape(ROOT)
+    safe_path = path_env.replace("\n", "").replace("\r", "").replace("%", "%%")
     return (f"[Unit]\nDescription=ANSX relay\nAfter=network-online.target\n\n"
-            f"[Service]\nWorkingDirectory={ROOT}\nEnvironment=PATH={path_env}\nExecStart={quoted}\n"
+            f"[Service]\nWorkingDirectory={safe_root}\nEnvironment=PATH={safe_path}\nExecStart={quoted}\n"
             f"Restart=on-failure\nRestartSec=30\n\n[Install]\nWantedBy=default.target\n")
 
 
 def windows_task_command(cmd: list[str], log: str) -> list[str]:
+    for part in list(cmd) + [log]:
+        if any(ch in part for ch in ("\n", "\r", "&", "|", "^")):
+            raise ValueError(f"Unsafe character in Windows scheduled task argument: {part!r}")
     run = subprocess.list2cmdline(cmd + ["--log", log])
     return ["schtasks", "/Create", "/F", "/SC", "ONLOGON", "/RL", "LIMITED", "/TN", AUTOSTART_TASK, "/TR", run]
 
@@ -541,6 +610,8 @@ def main() -> int:
             sys.exit(f"Port {args.port} is used by another program that is not an ANSX relay.\n"
                      f"Use a different port:  python3 run_relay.py --tunnel --port {args.port + 1}")
         env = dict(os.environ, ANSX_RELAY_DATA=args.data)
+        if args.tunnel or args.tailscale:
+            env["ANSX_TRUST_PROXY"] = "1"
         relay = subprocess.Popen(
             [sys.executable, "-m", "uvicorn", "relay.server:create_app", "--factory", "--host", args.host,
              "--port", str(args.port), "--log-level", "warning", "--proxy-headers",

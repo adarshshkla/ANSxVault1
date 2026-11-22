@@ -202,3 +202,36 @@ def test_a_resolver_that_cached_no_such_name_does_not_hide_a_live_address(monkey
     assert run_relay.resolve_via_public_dns("vault-mac.tail1234.ts.net") == "103.84.155.217"
     answers["https://dns.google/resolve"] = {"Status": 3}
     assert run_relay.resolve_via_public_dns("vault-mac.tail1234.ts.net") == ""
+
+
+def test_funnel_restarts_when_public_probe_keeps_failing(tmp_path):
+    exe, log = _fake_tailscale(tmp_path, {})
+    calls = []
+
+    def fake_probe(_url):
+        # Stay healthy until the first process has logged startup, then fail twice to trigger a restart.
+        if not log.exists() or not log.read_text().strip():
+            return True
+        if len(calls) < 2:
+            calls.append(False)
+            return False
+        calls.append(True)
+        return True
+
+    seen = []
+    funnel = run_relay.TailscaleFunnel(
+        exe, 8123, "https://vault-mac.tail1234.ts.net", seen.append,
+        health_interval=0.05, fail_threshold=2, restart_delay=0.1, probe=fake_probe,
+    )
+    funnel.start()
+    try:
+        end = time.time() + 10
+        while time.time() < end:
+            if log.exists() and len(log.read_text().splitlines()) >= 2:
+                break
+            time.sleep(0.05)
+        assert len(log.read_text().splitlines()) >= 2
+        assert calls[:2] == [False, False]
+        assert seen == ["https://vault-mac.tail1234.ts.net"]
+    finally:
+        funnel.stop()

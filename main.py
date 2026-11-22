@@ -85,6 +85,25 @@ def self_test() -> int:
     return 1 if problems else 0
 
 
+def _keep_running_on_error(kind, value, tb) -> None:
+    """
+    An error inside a Qt callback (a click handler, a timer, a paint) is written to the log, with its traceback, and
+    the app carries on. PyQt's default is to abort the whole app: the window vanishes and anything in progress is lost.
+    """
+    import traceback
+    logging.getLogger("ansx").error("Unexpected error (the app kept running):\n%s",
+                                    "".join(traceback.format_exception(kind, value, tb)))
+    try:
+        from ui.main_window import MainWindow
+        for w in QApplication.topLevelWidgets():
+            if isinstance(w, MainWindow):
+                w.toasts_show("Something went wrong, and it was written to the app's log. If it keeps happening, "
+                              "Settings → Save a support report.", "error")
+                break
+    except Exception:                                      # the notice is a courtesy; never fail inside the hook
+        pass
+
+
 def main() -> int:
     if "--self-test" in sys.argv:
         return self_test()
@@ -98,6 +117,7 @@ def main() -> int:
         return 0
     import support
     support.enable_file_logging()                         # <vault>/logs/app.log, secrets removed as it is written
+    sys.excepthook = _keep_running_on_error               # an error in a click or a timer is logged, never a crash
     from ui import icons
     app.setWindowIcon(icons.app_icon())                   # Dock / taskbar / window icon (not the Python rocket)
 

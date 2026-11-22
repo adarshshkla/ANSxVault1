@@ -31,13 +31,14 @@ class SyncPoller(QThread):
     new_items = pyqtSignal(list)                 # inbox items not seen before in this session
     status = pyqtSignal(str)
 
-    def __init__(self, client: RelayClient, interval: float = 8.0, on_start=None):
+    def __init__(self, client: RelayClient, interval: float = 8.0, on_start=None, on_poll=None):
         super().__init__()
-        self._client, self._interval, self._on_start = client, interval, on_start
+        self._client, self._interval, self._on_start, self._on_poll = client, interval, on_start, on_poll
         self._running = True
         self._seen: set[str] = set()
         self._last_in: list | None = None
         self._last_out: list | None = None
+        self._last_maint: float = 0.0
 
     def stop(self) -> None:
         self._running = False
@@ -62,12 +63,22 @@ class SyncPoller(QThread):
                 if result == "conflict":
                     self.status.emit("⚠ The relay already holds a DIFFERENT key for your name — sending/receiving disabled")
                     return
+                if result == "kt_error":
+                    self.status.emit("⚠ Key Transparency verification failed on relay — sending/receiving disabled")
+                    return
             except Exception as exc:             # never let a hook kill the poller
                 logger.warning("start hook failed: %s", exc)
         delay, failing = self._interval, False
+        self._last_maint = time.time()
         while self._running:
             try:
                 self.poll_once()
+                if self._on_poll and (time.time() - self._last_maint) >= 120:
+                    self._last_maint = time.time()
+                    try:
+                        self._on_poll()
+                    except Exception as exc:
+                        logger.debug("poll maintenance skipped: %s", exc)
                 if failing:
                     self.status.emit("● Relay connected")
                 failing, delay = False, self._interval
