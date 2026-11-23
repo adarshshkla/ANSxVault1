@@ -1,0 +1,12 @@
+flowchart TD
+    Start["Start: Receiver Accepts in Inbox"] --> Download["Resumable Download from Relay<br/>HTTP Range download of Ghost Map PNG"]
+    Download --> LSB["Ghost Map LSB Extraction<br/>Unwrap AES key (RSA-OAEP); decrypt manifest"]
+    LSB --> SigCheck["Verify Sender Signature<br/>RSA-PSS check against pinned public key"]
+    SigCheck --> Fetch["Materialize Shards (courier.fetch_shards)<br/>Decode inline shard 12; fetch cloud shards 1..11"]
+    Fetch --> Validate["Validate 52-Byte Headers & CRC32<br/>Group shards by matching salt and blob_len"]
+    Validate --> Decision{"At least 8 valid<br/>intact shards?"}
+    Decision -- No --> Abort["Abort Reconstruction<br/>EngineError Code -10<br/>Fewer than K=8 shards"]
+    Decision -- Yes --> Invert["Vandermonde Matrix Inversion<br/>Select K=8 shards; invert 8x8 matrix over GF(2^8)"]
+    Invert --> Decode["Decode Padded Ciphertext Blob<br/>Matrix-vector multiplication restores stream"]
+    Decode --> Decrypt["AES-256-GCM Decryption<br/>Verify tag; decrypt compressed payload"]
+    Decrypt --> Decompress["Zlib Decompress & Save Sanitized File<br/>Save to Downloads/A.N.Sx Vault/<file>"]

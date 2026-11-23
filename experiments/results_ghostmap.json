@@ -1,0 +1,49 @@
+{
+  "timestamp": "2026-09-29T04:30:15Z",
+  "rsa_bits": 2048,
+  "reps": 5,
+  "sizes": {
+    "tiny_manifest": {
+      "payload_bytes": 57,
+      "carrier_pixels": 1440000,
+      "carrier_image_bytes": 1814531,
+      "ghost_image_bytes": 1816820,
+      "image_overhead_bytes": 2289,
+      "embed": {
+        "mean_s": 0.734971,
+        "min_s": 0.704468,
+        "max_s": 0.828472,
+        "median_s": 0.710177,
+        "stddev_s": 0.047198
+      },
+      "extract": {
+        "mean_s": 0.117568,
+        "min_s": 0.095191,
+        "max_s": 0.189626,
+        "median_s": 0.09969,
+        "stddev_s": 0.036258
+      }
+    },
+    "medium_manifest": {
+      "payload_bytes": 2520,
+      "carrier_pixels": 1440000,
+      "carrier_image_bytes": 1813052,
+      "ghost_image_bytes": 1821118,
+      "image_overhead_bytes": 8066,
+      "embed": {
+        "mean_s": 0.719309,
+        "min_s": 0.704001,
+        "max_s": 0.749671,
+        "median_s": 0.70902,
+        "stddev_s": 0.017168
+      },
+      "extract": {
+        "mean_s": 0.115815,
+        "min_s": 0.101295,
+        "max_s": 0.13976,
+        "median_s": 0.106498,
+        "stddev_s": 0.015139
+      }
+    }
+  }
+}

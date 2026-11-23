@@ -1,0 +1,121 @@
+{
+  "timestamp": "2026-09-29T04:21:46Z",
+  "tests": {
+    "round_trip_1KB": {
+      "pass": true,
+      "original_hash": "0e0ca23084ffcae888020cad93ee8da09b5e584c2bf952c0ba7e340f10b75cdf",
+      "recovered_hash": "0e0ca23084ffcae888020cad93ee8da09b5e584c2bf952c0ba7e340f10b75cdf",
+      "shards_produced": 12,
+      "error": null
+    },
+    "round_trip_64KB": {
+      "pass": true,
+      "original_hash": "458ed4bb5c1c332fbf6f670085fcbb074b05399353b60383648503ee074ddfcb",
+      "recovered_hash": "458ed4bb5c1c332fbf6f670085fcbb074b05399353b60383648503ee074ddfcb",
+      "shards_produced": 12,
+      "error": null
+    },
+    "round_trip_1MB": {
+      "pass": true,
+      "original_hash": "3996fec3b10496df51066c310912a23af97e2bc8458ede261d20a987391e217f",
+      "recovered_hash": "3996fec3b10496df51066c310912a23af97e2bc8458ede261d20a987391e217f",
+      "shards_produced": 12,
+      "error": null
+    },
+    "round_trip_10MB": {
+      "pass": true,
+      "original_hash": "82c8482b2ffc35517ebfe8a8c182c5921d2d73ac52951f35fa9748e6c1ea9d4d",
+      "recovered_hash": "82c8482b2ffc35517ebfe8a8c182c5921d2d73ac52951f35fa9748e6c1ea9d4d",
+      "shards_produced": 12,
+      "error": null
+    },
+    "round_trip_100MB": {
+      "pass": true,
+      "original_hash": "fe92d75e294f8c07df10e48c2a64c32986b2dc87e163b768e30a4f85e7540bde",
+      "recovered_hash": "fe92d75e294f8c07df10e48c2a64c32986b2dc87e163b768e30a4f85e7540bde",
+      "shards_produced": 12,
+      "error": null
+    },
+    "wrong_key_1KB": {
+      "pass": true,
+      "note": "EngineError code=-11",
+      "error": "Authentication failed: wrong key, or the shards were tampered with / corrupted."
+    },
+    "wrong_key_1MB": {
+      "pass": true,
+      "note": "EngineError code=-11",
+      "error": "Authentication failed: wrong key, or the shards were tampered with / corrupted."
+    },
+    "erasure_d1_1MB": {
+      "pass": true,
+      "recovered": true,
+      "deleted": [
+        "fragment_1.ansx"
+      ],
+      "should_recover": true,
+      "error": null
+    },
+    "erasure_d2_1MB": {
+      "pass": true,
+      "recovered": true,
+      "deleted": [
+        "fragment_1.ansx",
+        "fragment_2.ansx"
+      ],
+      "should_recover": true,
+      "error": null
+    },
+    "erasure_d4_1MB": {
+      "pass": true,
+      "recovered": true,
+      "deleted": [
+        "fragment_1.ansx",
+        "fragment_2.ansx",
+        "fragment_3.ansx",
+        "fragment_4.ansx"
+      ],
+      "should_recover": true,
+      "error": null
+    },
+    "erasure_d5_1MB": {
+      "pass": true,
+      "recovered": false,
+      "deleted_count": 5,
+      "should_recover": false,
+      "error": "Fewer than 8 intact shards are available."
+    },
+    "corruption_c1_1MB": {
+      "pass": true,
+      "recovered": true,
+      "corrupted": [
+        "fragment_1.ansx"
+      ],
+      "should_recover": true,
+      "error": null
+    },
+    "corruption_c4_1MB": {
+      "pass": true,
+      "recovered": true,
+      "corrupted": [
+        "fragment_1.ansx",
+        "fragment_2.ansx",
+        "fragment_3.ansx",
+        "fragment_4.ansx"
+      ],
+      "should_recover": true,
+      "error": null
+    },
+    "corruption_c5_1MB": {
+      "pass": true,
+      "recovered": false,
+      "corrupted_count": 5,
+      "should_recover": false,
+      "error": "Fewer than 8 intact shards are available."
+    }
+  },
+  "summary": {
+    "total": 14,
+    "passed": 14,
+    "failed": 0
+  }
+}

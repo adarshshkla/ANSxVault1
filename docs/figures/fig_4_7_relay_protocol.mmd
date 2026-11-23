@@ -1,0 +1,31 @@
+sequenceDiagram
+    autonumber
+    actor Sender as Sender Client
+    participant Relay as FastAPI Relay Server
+    actor Receiver as Receiver Client
+
+    Note over Sender,Relay: Authentication: X-ANSX-User, Ts, Nonce, Sig (RSA-PSS)
+    Sender->>Relay: POST /v1/transfers (to, size, sha256)
+    Relay-->>Sender: 201 Created {id: tid, chunk_size: 256KB, n_chunks}
+
+    loop For each 256 KB chunk
+        Sender->>Relay: PUT /v1/transfers/{tid}/chunks/{idx} (data + X-Chunk-SHA256)
+        Relay-->>Sender: 200 OK {ok: true, idx: idx}
+    end
+
+    Sender->>Relay: POST /v1/transfers/{tid}/complete
+    Note over Relay: Validates whole-file SHA-256; state = ready
+
+    Receiver->>Relay: GET /v1/inbox (SyncPoller every 8s)
+    Relay-->>Receiver: 200 OK [{id, from, fingerprint, size}]
+
+    Note over Receiver: User reviews sender trust status and clicks Accept
+
+    Receiver->>Relay: GET /v1/transfers/{tid}/download (HTTP Range: bytes=0-)
+    Relay-->>Receiver: 206 Partial Content (streams Ghost Map PNG)
+
+    Note over Receiver: Verifies SHA-256 against commitment
+
+    Receiver->>Relay: POST /v1/transfers/{tid}/ack
+    Note over Relay: State = delivered; purges blob immediately (rm_blob)
+    Relay-->>Receiver: 200 OK {state: delivered}

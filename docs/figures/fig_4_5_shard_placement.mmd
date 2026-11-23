@@ -1,0 +1,18 @@
+graph TD
+    File["Original Input File"] --> Engine["RS(12, 8) Shatter Engine"]
+    Engine --> T1["Target 1: AWS S3<br/>Shards 1, 4, 7, 10 (4 shards)"]
+    Engine --> T2["Target 2: Cloudflare R2<br/>Shards 2, 5, 8, 11 (4 shards)"]
+    Engine --> T3["Target 3: Backblaze B2<br/>Shards 3, 6, 9 (3 shards)"]
+    Engine --> TM["Secure Manifest<br/>Shard 12 inline (1 shard)"]
+
+    subgraph OUTAGE["OUTAGE SIMULATION"]
+        T1 -. "FAILURE (4 shards lost)" .-> X["X"]
+    end
+
+    subgraph SURVIVORS["SURVIVING SHARDS"]
+        T2
+        T3
+        TM
+    end
+
+    SURVIVORS --> Rec["Total Available: 4 + 3 + 1 = 8 Shards<br/>Threshold K=8 Met -> 100% Recoverable"]

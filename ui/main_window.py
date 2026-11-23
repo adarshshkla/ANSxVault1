@@ -94,7 +94,7 @@ class MainWindow(QMainWindow):
     def __init__(self, ctl: Optional[AppController] = None):
         super().__init__()
         self.ctl = ctl or AppController()
-        self.setWindowTitle("A.N.Sx Vault")
+        self.setWindowTitle("ENTANGLE")
         self.setAcceptDrops(True)                      # drop a file anywhere to protect it
         self.setMinimumSize(980, 680)
         self.resize(1200, 800)
@@ -180,7 +180,7 @@ class MainWindow(QMainWindow):
         brand = QHBoxLayout()
         brand.setContentsMargins(6, 0, 0, 14)
         brand.addWidget(IconBadge("shield", "primary", 36))
-        name = label("A.N.Sx Vault", "h2", wrap=False)
+        name = label("ENTANGLE", "h2", wrap=False)
         name.setObjectName("Brand")                    # the neon wordmark (theme.py)
         brand.addWidget(name, 1)
         lay.addLayout(brand)
@@ -252,7 +252,7 @@ class MainWindow(QMainWindow):
         if not QSystemTrayIcon.isSystemTrayAvailable():
             return None
         tray = QSystemTrayIcon(icons.app_icon(), self)
-        tray.setToolTip("A.N.Sx Vault")
+        tray.setToolTip("ENTANGLE")
         tray.setContextMenu(self._build_tray_menu())
         tray.activated.connect(self._tray_clicked)
         tray.messageClicked.connect(self.bring_to_front)      # "New file from sam" clicked
@@ -266,7 +266,7 @@ class MainWindow(QMainWindow):
         self._tray_status.setEnabled(False)
         self._tray_inbox = menu.addAction("", lambda: (self.bring_to_front(), self.go("inbox")))
         menu.addSeparator()
-        menu.addAction("Open A.N.Sx Vault", self.bring_to_front)
+        menu.addAction("Open ENTANGLE", self.bring_to_front)
         self._tray_lock = menu.addAction("Lock now", self._lock)
         menu.addSeparator()
         menu.addAction("Quit", self.quit_app)             # goes through the "transfer still running?" check
@@ -308,10 +308,10 @@ class MainWindow(QMainWindow):
                 ("File", "Settings…", "Ctrl+,", lambda _c=False: self._shortcut("settings"))]
         for i, (key, text, _icon) in enumerate(NAV, start=1):
             cmds.append(("Go", text, f"Ctrl+{i}", lambda _c=False, k=key: self._shortcut(k)))
-        cmds.append(("File", "Quit A.N.Sx Vault", "Ctrl+Q", self.quit_app))
+        cmds.append(("File", "Quit ENTANGLE", "Ctrl+Q", self.quit_app))
         cmds += [("Help", "Keyboard Shortcuts", "Ctrl+/", self._show_shortcuts),
                  ("Help", "Save a Support Report…", "", self._support_report),
-                 ("Help", "About A.N.Sx Vault", "", self._about)]
+                 ("Help", "About ENTANGLE", "", self._about)]
         return cmds
 
     def _install_commands(self) -> None:
@@ -391,14 +391,14 @@ class MainWindow(QMainWindow):
     def _about(self) -> None:
         from PyQt6.QtWidgets import QDialog
         dlg = QDialog(self)
-        dlg.setWindowTitle("About A.N.Sx Vault")
+        dlg.setWindowTitle("About ENTANGLE")
         dlg.setMinimumWidth(440)
         lay = QVBoxLayout(dlg)
         lay.setContentsMargins(30, 28, 30, 22)
         lay.setSpacing(10)
         logo = QLabel()
         logo.setPixmap(icons.app_icon().pixmap(88, 88))
-        name = label("A.N.Sx Vault", "display", wrap=False)
+        name = label("ENTANGLE", "display", wrap=False)
         ver = label(f"Version {APP_VERSION}", "faint", wrap=False)
         tag = label("Send files that only the right person can open.", "muted", wrap=False)
         for w in (logo, name, ver, tag):
@@ -596,7 +596,7 @@ class MainWindow(QMainWindow):
     def _set_waiting(self, n: int) -> None:
         """Inbox count on the sidebar badge and in the window title (seen in the taskbar / window list)."""
         self.nav["inbox"].set_badge(n)
-        self.setWindowTitle(f"A.N.Sx Vault ({n} waiting)" if n else "A.N.Sx Vault")
+        self.setWindowTitle(f"ENTANGLE ({n} waiting)" if n else "ENTANGLE")
         try:
             QApplication.instance().setBadgeNumber(n)         # the count on the Dock / taskbar icon (Qt 6.5+)
         except (AttributeError, RuntimeError):
@@ -705,7 +705,7 @@ class MainWindow(QMainWindow):
         if self._tray is not None and not self.isActiveWindow() and kind in ("success", "warning", "error"):
             icon = {"success": QSystemTrayIcon.MessageIcon.Information, "warning": QSystemTrayIcon.MessageIcon.Warning,
                     "error": QSystemTrayIcon.MessageIcon.Critical}[kind]
-            self._tray.showMessage("A.N.Sx Vault", message, icon, 6000)
+            self._tray.showMessage("ENTANGLE", message, icon, 6000)
 
     def _relay_state(self, state: str, message: str) -> None:
         text, kind = {"online": ("Online", "success"), "connecting": ("Connecting…", "info"),
@@ -739,7 +739,7 @@ class MainWindow(QMainWindow):
                                on_click=lambda: self.root_stack.currentIndex() == 1 and self.go("inbox"))
         QApplication.alert(self)
         if self._tray and not self.isActiveWindow():
-            self._tray.showMessage("A.N.Sx Vault", f"New file from {names}", QSystemTrayIcon.MessageIcon.Information, 6000)
+            self._tray.showMessage("ENTANGLE", f"New file from {names}", QSystemTrayIcon.MessageIcon.Information, 6000)
 
     # ── theme ────────────────────────────────────────────────────────────────
     def set_theme(self, name: str) -> None:
@@ -794,7 +794,7 @@ class MainWindow(QMainWindow):
         if not pref("tray_hint_shown", False) and self._tray is not None:
             set_pref("tray_hint_shown", True)
             self._tray.showMessage(
-                "A.N.Sx Vault is still running",
+                "ENTANGLE is still running",
                 "It keeps receiving and tells you when a file arrives (until it locks). Click the icon to open it, "
                 "or choose Quit from its menu.", QSystemTrayIcon.MessageIcon.Information, 8000)
 

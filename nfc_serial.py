@@ -1,5 +1,6 @@
 import hashlib
 import hmac
+import json
 import logging
 import os
 import re
@@ -37,6 +38,35 @@ _KNOWN_VIDS = {0x2341, 0x2A03, 0x1A86, 0x10C4, 0x0403}
 _NAME_HINTS = ("arduino", "ch340", "ch341", "cp210", "ftdi", "usb serial", "usb-serial", "wch")
 _DEVICE_RE = re.compile(r"(ttyACM\d+|ttyUSB\d+|cu\.usbmodem|cu\.usbserial|^COM\d+$)", re.IGNORECASE)
 _NEVER = ("bluetooth", "debug-console", "wlan", "irda")
+
+
+def _uid_store_path() -> str:
+    """Local mapping file used only when the Nano runs UID-only 9600-baud firmware (proto 0)."""
+    try:
+        import paths
+        base = paths.vault_home()
+        os.makedirs(base, exist_ok=True)
+        return os.path.join(base, ".uid_cards.json")
+    except Exception:
+        return os.path.join(os.path.dirname(os.path.abspath(__file__)), ".uid_cards.json")
+
+
+def _load_uid_store() -> dict[str, str]:
+    path = _uid_store_path()
+    if not os.path.exists(path):
+        return {}
+    try:
+        with open(path, "r", encoding="utf-8") as f:
+            data = json.load(f)
+            return data if isinstance(data, dict) else {}
+    except Exception:
+        return {}
+
+
+def _save_uid_store(store: dict[str, str]) -> None:
+    path = _uid_store_path()
+    with open(path, "w", encoding="utf-8") as f:
+        json.dump(store, f, indent=2)
 
 
 def card_key(uid_hex: str) -> str:
@@ -89,9 +119,9 @@ def reader_status() -> str:
 
 
 class HardwareNFCBridge:
-    proto = PROTOCOL                              # firmware protocol; 2 = per-card keys + same-card writes
-    last_uid: str | None = None                   # card seen by the last successful read (protocol 2)
-    last_key: str | None = None                   # "C" = the card's own key, "D" = still the factory key
+    proto = PROTOCOL                              # 2 = v2 firmware, 1 = v1 READ/WRITE, 0 = 9600-baud UID-only auto-scan
+    last_uid: str | None = None                   # card seen by the last successful read
+    last_key: str | None = None                   # "C" = card's own key, "D" = factory key, "U" = UID-only mode
 
     def __init__(self, baud_rate=115200):
         self.baud_rate = baud_rate
@@ -100,15 +130,28 @@ class HardwareNFCBridge:
         self.proto = 1
         if not self.port:
             return
+
+        # Try configured baud first (115200), then fall back to 9600 for older/frozen Nano firmware.
+        bauds_to_try = [baud_rate] if baud_rate == 9600 else [baud_rate, 9600]
+        for baud in bauds_to_try:
+            if self._try_connect(baud):
+                return
+
+        logger.info(f"{self.port} did not identify as the ANSX reader; ignoring it.")
+
+    def _try_connect(self, baud: int) -> bool:
         try:
-            ser = serial.Serial(self.port, self.baud_rate, timeout=1)
-            # Opening the port resets the Arduino; the sketch prints READY when the PN532 answered.
-            deadline = time.time() + 4
+            ser = serial.Serial(self.port, baud, timeout=1)
+            # Opening the port toggles DTR and resets the Arduino; wait for READY.
+            deadline = time.time() + (3.0 if baud == 115200 else 4.0)
             ready = False
+            detected_proto = 0 if baud == 9600 else 1
             while time.time() < deadline:
                 line = ser.readline().decode(errors="ignore").strip()
                 if line.startswith("ANSX_READER "):
-                    self.proto = int(line.split()[1]) if line.split()[1].isdigit() else 1
+                    parts = line.split()
+                    if len(parts) > 1 and parts[1].isdigit():
+                        detected_proto = int(parts[1])
                 if line == "READY":
                     ready = True
                     break
@@ -117,18 +160,26 @@ class HardwareNFCBridge:
                     break
             if not ready:
                 ser.close()
-                logger.info(f"{self.port} did not identify as the ANSX reader; ignoring it.")
-                return
+                return False
+
             ser.timeout = 2
             self.ser = ser
-            if self.proto < PROTOCOL:
+            self.baud_rate = baud
+            self.proto = detected_proto
+
+            if baud != 9600 and self.proto < PROTOCOL:
                 self.proto = self._ask_version()
-            logger.info(f"Reader ready on {self.port} (firmware protocol {self.proto})")
-            if self.proto < PROTOCOL:
+
+            logger.info(f"Reader ready on {self.port} at {baud} baud (firmware protocol {self.proto})")
+            if self.proto == 0:
+                logger.info("Running in 9600-baud UID-only auto-scan mode (card payloads mapped locally by UID).")
+            elif self.proto < PROTOCOL:
                 logger.warning("The reader runs old firmware: cards keep the factory key and a card swap between read and "
                                "write is not detected. Upload arduino_nfc/arduino_nfc.ino to the Arduino to fix this.")
+            return True
         except Exception as e:
-            logger.warning(f"Failed to connect: {e}")
+            logger.warning(f"Failed to connect at {baud} baud: {e}")
+            return False
 
     def is_connected(self) -> bool:
         if self.ser is None or not self.ser.is_open:
@@ -155,6 +206,36 @@ class HardwareNFCBridge:
                 self.ser.close()
         except Exception:
             pass
+
+    # ── protocol 0 (9600-baud UID-only auto-scan firmware) ───────────────────────────────────────
+    def _wait_for_uid_passive(self, timeout: float = 30, cancelled=None) -> str | None:
+        """Wait for the Nano to auto-print a `UID:<HEX>` line when a card is tapped."""
+        try:
+            self.ser.reset_input_buffer()
+        except (serial.SerialException, OSError) as e:
+            logger.warning(f"Reader disconnected: {e}")
+            self._drop()
+            raise ReaderError(READER_LOST) from e
+
+        end = time.time() + timeout
+        while time.time() < end:
+            if cancelled and cancelled():
+                return None
+            try:
+                if self.ser.in_waiting > 0:
+                    line = self.ser.readline().decode(errors="ignore").strip()
+                    logger.debug("Arduino says: %s", _redact(line))
+                    if line.startswith("UID:"):
+                        uid = line[4:].strip().upper()
+                        if re.fullmatch(r"[0-9A-F]{8,20}", uid):
+                            return uid
+                else:
+                    time.sleep(0.05)
+            except (serial.SerialException, OSError) as e:
+                logger.warning(f"Reader disconnected: {e}")
+                self._drop()
+                raise ReaderError(READER_LOST) from e
+        return None
 
     # ── protocol 2 ───────────────────────────────────────────────────────────────────────────────
     def _ask_version(self) -> int:
@@ -183,7 +264,10 @@ class HardwareNFCBridge:
         return ""
 
     def wait_for_card(self, timeout: float = 30, cancelled=None) -> str | None:
-        """UID (8 hex) of the card put on the reader within `timeout` s, or None. Asks in short rounds so Cancel works."""
+        """UID of the card put on the reader within `timeout` s, or None. Asks in short rounds so Cancel works."""
+        if self.proto == 0:
+            return self._wait_for_uid_passive(timeout, cancelled)
+
         end = time.time() + timeout
         while time.time() < end:
             if cancelled and cancelled():
@@ -220,6 +304,13 @@ class HardwareNFCBridge:
         """The secret stored on the card, "" for a blank card, or None if no card was read in time."""
         if not self.is_connected():
             return None
+        if self.proto == 0:
+            self.last_uid = self.last_key = None
+            uid = self._wait_for_uid_passive(timeout, cancelled)
+            if not uid:
+                return None
+            self.last_uid, self.last_key = uid, "U"
+            return _load_uid_store().get(uid, "")
         if self._require_v2_or_legacy():
             return self._read_v1(timeout)
         self.last_uid = self.last_key = None
@@ -242,6 +333,20 @@ class HardwareNFCBridge:
         """
         if not self.is_connected():
             return False
+        if self.proto == 0:
+            raw = payload.encode("ascii")
+            if len(raw) > 16:
+                raise ValueError("A card holds at most 16 characters.")
+            uid = self.last_uid if same_card else self._wait_for_uid_passive(timeout)
+            if same_card and not uid:
+                raise ValueError("same_card needs a successful read first.")
+            if not uid:
+                return False
+            store = _load_uid_store()
+            store[uid] = payload
+            _save_uid_store(store)
+            self.last_uid, self.last_key = uid, "U"
+            return True
         if self._require_v2_or_legacy():
             return self._write_v1(payload, timeout)
         raw = payload.encode("ascii")
@@ -284,12 +389,10 @@ class HardwareNFCBridge:
         if not self.is_connected():
             return False
 
-        # Encode payload to hex — Arduino's hex branch handles this perfectly
         hex_payload = payload.encode('utf-8').hex().upper()
-        
+
         start_time = time.time()
         while (time.time() - start_time) < timeout:
-            # Re-send the WRITE command each loop so Arduino waits for the next tap
             try:
                 self.ser.reset_input_buffer()
                 cmd = f"WRITE:{hex_payload}\n"
@@ -301,7 +404,7 @@ class HardwareNFCBridge:
             logger.info("WRITE command sent, waiting for card tap...")
 
             attempt_start = time.time()
-            while (time.time() - attempt_start) < 12:  # 12s per attempt
+            while (time.time() - attempt_start) < 12:
                 try:
                     if self.ser.in_waiting > 0:
                         line = self.ser.readline().decode(errors='ignore').strip()
@@ -310,8 +413,7 @@ class HardwareNFCBridge:
                             return True
                         if line.startswith("ERROR"):
                             logger.warning(f"Write attempt failed ({line}), retrying...")
-                            break  # break inner loop → retry outer loop
-                        # WAITING_FOR_CARD / other status messages: keep waiting
+                            break
                 except (serial.SerialException, OSError) as e:
                     logger.warning(f"Serial error during write: {e}")
                     self._drop()
@@ -349,7 +451,7 @@ class HardwareNFCBridge:
                             raw = bytes.fromhex(hex_data)
                             return raw.decode('ascii', errors='ignore').rstrip('\x00')
                         except Exception:
-                            return hex_data   # fallback: return raw hex string
+                            return hex_data
                     if line.startswith("ERROR"):
                         logger.warning(f"Read failed: {line}")
                         return None
@@ -387,6 +489,7 @@ def get_shared_bridge() -> HardwareNFCBridge:
 # ── PyQt6 QThread Wrappers ────────────────────────────────────────────────
 from PyQt6.QtCore import QThread, pyqtSignal
 
+
 class NFCWriteWorker(QThread):
     """Runs the hardware NFC write operation in the background."""
     finished = pyqtSignal(bool)
@@ -399,6 +502,7 @@ class NFCWriteWorker(QThread):
         bridge = get_shared_bridge()
         success = bridge.write_payload_to_tag(self.payload)
         self.finished.emit(success)
+
 
 class NFCReadWorker(QThread):
     """Runs the hardware NFC read operation in the background."""

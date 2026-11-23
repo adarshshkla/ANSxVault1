@@ -1,0 +1,29 @@
+{
+  "captured_at_utc": "2026-09-29T04:30:25Z",
+  "os": {
+    "system": "Windows",
+    "release": "10",
+    "version": "10.0.26200",
+    "machine": "AMD64",
+    "full": "Windows-10-10.0.26200-SP0"
+  },
+  "cpu": {
+    "model": "AMD64 Family 25 Model 124 Stepping 0, AuthenticAMD",
+    "physical_cores": 6,
+    "logical_cores": 12,
+    "architecture": 64
+  },
+  "ram_gb": 16.36,
+  "python": {
+    "version": "3.11.2 (tags/v3.11.2:878ead1, Feb  7 2023, 16:38:35) [MSC v.1934 64 bit (AMD64)]",
+    "implementation": "CPython",
+    "executable": "C:\\Users\\amshu\\AppData\\Local\\Programs\\Python\\Python311\\python.exe"
+  },
+  "compiler": {
+    "executable": "c++",
+    "version": "c++ (Rev13, Built by MSYS2 project) 15.2.0",
+    "full_command": "c++ -std=c++17 -O2 -Wall -Wextra -shared C:\\Users\\amshu\\Desktop\\projects\\ANSxVault1\\shatter_engine.cpp -o C:\\Users\\amshu\\Desktop\\projects\\ANSxVault1\\shatter.dll -static-libgcc -static-libstdc++ -lcrypto -lz"
+  },
+  "openssl_version": "OpenSSL 1.1.1s  1 Nov 2022",
+  "zlib_version": "1.2.13"
+}

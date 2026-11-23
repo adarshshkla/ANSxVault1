@@ -1,0 +1,64 @@
+graph TB
+    subgraph SENDER["Sender Client (PyQt6)"]
+        UI_S["PyQt6 GUI / Controller"]
+        VS_S["Vault Service (vault_service.py)"]
+        ENG_S["Shatter Engine (C++17)"]
+        CD_S["Cloud Dispatcher (boto3)"]
+        GM_S["Ghost Map Embedder"]
+        UI_S --> VS_S
+        VS_S --> ENG_S
+        VS_S --> CD_S
+        VS_S --> GM_S
+    end
+
+    subgraph NFC_S["Hardware Security Root"]
+        ARD_S["Arduino Uno + PN532"]
+        TAG_S["MIFARE Classic 1K Card"]
+        ARD_S --- TAG_S
+    end
+    NFC_S -- "USB Serial 115200 baud" --> SENDER
+
+    subgraph RELAY["FastAPI Relay Server"]
+        MB["Resumable Mailbox (256 KB Chunks)"]
+        DIR["Public Key Directory"]
+        DB["SQLite WAL (relay.db)"]
+        MB --- DB
+        DIR --- DB
+    end
+
+    subgraph CLOUD["Multi-Cloud Storage (11 Shards)"]
+        S3["AWS S3 (4 shards)"]
+        R2["Cloudflare R2 (4 shards)"]
+        B2["Backblaze B2 (3 shards)"]
+    end
+
+    subgraph RECEIVER["Receiver Client (PyQt6)"]
+        UI_R["PyQt6 GUI / SyncPoller"]
+        VS_R["Reconstruct Service"]
+        ENG_R["Unshatter Engine (C++17)"]
+        SR_R["Shard Retriever"]
+        GM_R["Ghost Map Extractor"]
+        UI_R --> VS_R
+        VS_R --> ENG_R
+        VS_R --> SR_R
+        VS_R --> GM_R
+    end
+
+    subgraph NFC_R["Receiver Hardware Root"]
+        ARD_R["Arduino Uno + PN532"]
+        TAG_R["MIFARE Classic 1K Card"]
+        ARD_R --- TAG_R
+    end
+    NFC_R -- "USB Serial 115200 baud" --> RECEIVER
+
+    subgraph CHAIN["Optional: Polygon Amoy Smart Contracts"]
+        REG["ANSXRegistry.sol"]
+        SB["SessionBroker.sol"]
+    end
+
+    SENDER -- "Channel 1: Ghost Map Upload" --> RELAY
+    RELAY -- "Channel 1: Range Download" --> RECEIVER
+    SENDER -- "Channel 2: 11 Shards Upload" --> CLOUD
+    CLOUD -- "Channel 2: Presigned GET" --> RECEIVER
+    SENDER -. "Optional Registry" .-> CHAIN
+    RECEIVER -. "Optional Signaling" .-> CHAIN

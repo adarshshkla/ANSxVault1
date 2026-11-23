@@ -1,0 +1,17 @@
+flowchart TD
+    subgraph Mode2["Mode 2 Binary Container Layout"]
+        M1["Magic: 'ANSX' (4B)"] --- M2["Mode: 0x02 (1B)"]
+        M2 --- M3["Payload Len: uint32 BE (4B)"]
+        M3 --- M4["RSA Len: uint16 BE (2B) = 512"]
+        M4 --- M5["RSA-OAEP Wrapped Key (512B)"]
+        M5 --- M6["Nonce IV (12B)"]
+        M6 --- M7["AES-256-GCM Ciphertext + Tag"]
+    end
+
+    subgraph LSB["LSB Pixel Steganography (24-bit RGB)"]
+        P1["Pixel 1: Red byte (b0) | Green byte (b1) | Blue byte (b2)"]
+        P2["Pixel 2: Red byte (b3) | Green byte (b4) | Blue byte (b5)"]
+        P3["... sequential 3 bits per pixel across S >= 1200 px ..."]
+    end
+
+    Mode2 --> LSB

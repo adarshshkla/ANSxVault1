@@ -60,7 +60,7 @@ class VaultRow(QWidget):
         send = Button("Send", "primary", "send", "sm")
         restore = Button("Restore", "secondary", "download", "sm")
         remove = Button("", "ghost", "trash", "sm")
-        remove.setToolTip("Remove from my vault")
+        remove.setToolTip("Remove from ENTANGLE")
         send.clicked.connect(lambda: self.send_clicked.emit(self.entry_id))
         restore.clicked.connect(lambda: self.restore_clicked.emit(self.entry_id))
         remove.clicked.connect(lambda: self.remove_clicked.emit(self.entry_id))
@@ -79,7 +79,7 @@ class VaultRow(QWidget):
             menu.addAction("Show the package in " + ("Finder" if sys.platform == "darwin" else "its folder"),
                            lambda: open_folder(self._package))
         menu.addSeparator()
-        menu.addAction("Remove from my vault…", lambda: self.remove_clicked.emit(self.entry_id))
+        menu.addAction("Remove from ENTANGLE…", lambda: self.remove_clicked.emit(self.entry_id))
         menu.exec(e.globalPos())
         menu.deleteLater()                                # one menu per right-click, not one kept forever
 

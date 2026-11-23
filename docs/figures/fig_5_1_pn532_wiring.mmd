@@ -1,0 +1,33 @@
+graph LR
+    subgraph ARDUINO["Arduino Uno / Nano"]
+        A_5V["5V"]
+        A_GND["GND"]
+        A_A4["A4 (SDA)"]
+        A_A5["A5 (SCL)"]
+        A_D2["D2 (PN532_IRQ)"]
+        A_D3["D3 (PN532_RESET)"]
+        A_USB["USB Serial (115200 baud)"]
+    end
+
+    subgraph PN532["Adafruit PN532 Breakout"]
+        P_VCC["VCC"]
+        P_GND["GND"]
+        P_SDA["SDA"]
+        P_SCL["SCL"]
+        P_IRQ["IRQ"]
+        P_RST["RST0"]
+        P_CFG["I2C Mode: SEL0=1, SEL1=0"]
+    end
+
+    A_5V === P_VCC
+    A_GND === P_GND
+    A_A4 === P_SDA
+    A_A5 === P_SCL
+    A_D2 === P_IRQ
+    A_D3 === P_RST
+
+    subgraph CARD["MIFARE Classic 1K RFID Card"]
+        C_SEC["Sector 1, Block 4: 16B Secret"]
+        C_TRL["Sector 1, Block 7: Key A/B"]
+    end
+    PN532 -. "13.56 MHz RF Field" .- CARD

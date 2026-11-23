@@ -49,7 +49,7 @@ def confirm_remove(parent, name: str, cloud_pieces: int, waiting: list) -> Optio
     from ever opening it, so that option starts unticked and the dialog says who is still waiting.
     """
     dlg = QDialog(parent)
-    dlg.setWindowTitle("Remove from your vault?")
+    dlg.setWindowTitle("Remove from ENTANGLE?")
     dlg.setModal(True)
     dlg.setMinimumWidth(460)
     lay = QVBoxLayout(dlg)

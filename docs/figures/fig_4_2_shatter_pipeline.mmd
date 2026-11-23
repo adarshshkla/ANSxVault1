@@ -1,0 +1,8 @@
+flowchart TD
+    A["Raw Input File"] --> B["zlib Compression (prepend 8B raw_len)"]
+    B --> C["HKDF-SHA256 Key Derivation<br/>Salt (32B) + Ephemeral Key (C1)"]
+    C --> D["AES-256-GCM Encryption<br/>12B Nonce, 16B Tag, AAD bound"]
+    D --> E["Zero-Padding to Multiple of K=8"]
+    E --> F["RS(12,8) Vandermonde Encoding over GF(2^8)<br/>V[n][k] = (x_n)^k"]
+    F --> G["Prepend 52-Byte Binary Header<br/>ANSX | ver 2 | idx | K=8 | N=12 | salt(32) | len(8) | crc32(4)"]
+    G --> H["12 Shard Files (.ansx)<br/>fragment_1.ansx ... fragment_12.ansx"]

@@ -1,0 +1,17 @@
+classDiagram
+    class ANSXRegistry {
+        +registerProfile(username, pubKey, ipAddr, ethAddr)
+        +updateIP(username, ipAddr)
+        +getPublicKey(username) string
+        +getEthAddress(username) address
+        +isUserRegistered(username) bool
+    }
+
+    class SessionBroker {
+        +postOffer(recipient, senderUsername, encryptedCode, ttlSeconds)
+        +getActiveOffers(recipient) Offer[]
+        +claimOffer(offerIndex)
+        +getOfferCount(recipient) uint256
+    }
+
+    ANSXRegistry <.. SessionBroker : Resolves recipient Ethereum address & public key

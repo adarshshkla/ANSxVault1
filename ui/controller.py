@@ -702,7 +702,7 @@ class AppController(QObject):
                 left = result["total"] - result["deleted"]
                 raise vault_service.VaultError(
                     f"{left} of {result['total']} pieces could not be deleted: {'; '.join(result['problems'][:2])}. "
-                    "The file stays in your vault, so you can fix that and try again.")
+                    "The file stays in ENTANGLE, so you can fix that and try again.")
             return result
         return Job(work, "remove")
 
@@ -711,7 +711,7 @@ class AppController(QObject):
         ok = VaultLedger.remove_entry(entry_id, owner=self.operator)
         if ok and entry:
             where = (f" and deleted its {cloud_deleted} pieces from cloud storage" if cloud_deleted else "")
-            activity.add("security", f"Removed {entry['original_filename']} from your vault{where}",
+            activity.add("security", f"Removed {entry['original_filename']} from ENTANGLE{where}",
                          operator=self.operator or "")
             self.vault_changed.emit()
             self.activity_changed.emit()

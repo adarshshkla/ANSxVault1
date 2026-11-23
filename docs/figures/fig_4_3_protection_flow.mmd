@@ -1,0 +1,12 @@
+flowchart TD
+    Start["Start: File Selection & Identity Unlock"] --> Shatter["Native Engine Shatter<br/>zlib -> AES-GCM -> RS(12,8) in workdir"]
+    Shatter --> Decision{"Cloud Storage<br/>Configured?"}
+    Decision -- Yes --> UploadCloud["Concurrent S3 Upload<br/>Shards 1..11 across S3/R2/B2<br/>Generate 7-day presigned URLs"]
+    Decision -- No --> Offline["Offline Mode<br/>All 12 shards stay local (inline)<br/>Capped at 10 MB limit"]
+    UploadCloud --> Manifest["Compile Manifest (courier.py)<br/>Original name, key C1, 12 hashes, URLs,<br/>Shard 12 inline Base64"]
+    Offline --> Manifest
+    Manifest --> Sign["Sign Manifest (vault_service.py)<br/>RSA-PSS-SHA256 binding sender + recipient"]
+    Sign --> Carrier["Make Carrier Image (ghost_map.py)<br/>Image.effect_noise -> PNG >= 1200x1200 px"]
+    Carrier --> Embed["Hide Payload in Image<br/>AES-GCM + RSA-OAEP wrapped key<br/>Embed Mode 2 bits in LSBs"]
+    Embed --> Cleanup["Clean Up Workdir & Update Ledger<br/>Wipe temp files; record in vault_ledger.json"]
+    Cleanup --> Relay["Optional Send via Relay<br/>Upload in 256 KB resumable chunks"]

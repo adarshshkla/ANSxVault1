@@ -34,7 +34,7 @@ def self_test() -> int:
             problems += 1
             print(f"  [FAIL] {name}: {exc}")
 
-    print("A.N.Sx Vault self-test")
+    print("ENTANGLE self-test")
     print(f"  python {sys.version.split()[0]} on {sys.platform}{' (packaged app)' if getattr(sys, 'frozen', False) else ''}")
 
     def engine_roundtrip():
@@ -107,8 +107,8 @@ def _keep_running_on_error(kind, value, tb) -> None:
 def main() -> int:
     if "--self-test" in sys.argv:
         return self_test()
-    QCoreApplication.setApplicationName("A.N.Sx Vault")
-    QCoreApplication.setOrganizationName("ANSX")
+    QCoreApplication.setApplicationName("ENTANGLE")
+    QCoreApplication.setOrganizationName("ENTANGLE")
     app = QApplication(sys.argv)
     import paths
     import single_instance

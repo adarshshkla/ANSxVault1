@@ -275,7 +275,7 @@ class ContactsPage(Page):
                 info(self, "Could not save", str(exc), "error")
 
     def _import(self) -> None:
-        path, _ = QFileDialog.getOpenFileName(self, "Choose an ID file", "", "ANSX ID (*.ansx_id)")
+        path, _ = QFileDialog.getOpenFileName(self, "Choose an ID file", "", "ENTANGLE ID (*.ansx_id)")
         if path:
             self.import_path(path)
 
