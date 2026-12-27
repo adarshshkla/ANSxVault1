@@ -129,11 +129,11 @@ class SettingsPage(Page):
         # ── relay ──
         rel = self.relay_card = Card(padding=20, spacing=10)
         rel.body.addWidget(_title("Connection", "wifi"))
-        rel.body.addWidget(label("The relay is the mailbox that carries your encrypted files between people. "
-                                 "It can never read them. Use the address your administrator gave you.", "muted"))
+        rel.body.addWidget(label("The encrypted transport endpoint (Serverless Edge Inbox or self-hosted node) "
+                                 "carries only blind post-quantum envelopes. It can never read your files.", "muted"))
         r = QHBoxLayout()
         self.relay_edit = QLineEdit()
-        self.relay_edit.setPlaceholderText("https://relay.example.com")
+        self.relay_edit.setPlaceholderText("https://entangle-edge-inbox.your-subdomain.workers.dev")
         self.relay_test = Button("Test", "secondary", "wifi")
         self.relay_save = Button("Save", "primary", "check")
         self.relay_test.clicked.connect(self._test_relay)
@@ -275,7 +275,7 @@ class SettingsPage(Page):
         fp = ctl.my_fingerprint()
         self.acct_fp.set(fp[:35] + "…" if len(fp) > 35 else (fp or "—"))
         tok = ctl.my_delivery_token()
-        self.acct_sealed.set("Active — delivery token ready" if tok else "Waiting for relay connection")
+        self.acct_sealed.set("Active — delivery token ready" if tok else "Waiting for connection")
         self.rot_tok_btn.setEnabled(bool(name) and ctl.relay_state == "online")
         self.rotate_btn.setEnabled(bool(name))
         self.rev_cert_btn.setEnabled(bool(name))
@@ -340,7 +340,7 @@ class SettingsPage(Page):
         self.relay_edit.setText(url)
         self.relay_msg.set("Saved. Reconnecting…", "success")
         self.relay_msg.show()
-        self.ctl.toast.emit("Relay address saved.", "success")
+        self.ctl.toast.emit("Service address saved.", "success")
 
     # ── storage ──────────────────────────────────────────────────────────────
     def _fill_storage(self) -> None:

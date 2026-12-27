@@ -63,7 +63,7 @@ def brand_header() -> QWidget:
     lay.setContentsMargins(0, 0, 0, 6)
     lay.setSpacing(8)
     lay.addWidget(art.Illustration("shield", 104), 0, Qt.AlignmentFlag.AlignHCenter)   # the mascot says hello
-    t = label("A.N.Sx Vault", "display", wrap=False)
+    t = label("ENTANGLE", "display", wrap=False)
     t.setAlignment(Qt.AlignmentFlag.AlignCenter)
     s = label("Send files that only the right person can open.", "muted", wrap=False)
     s.setAlignment(Qt.AlignmentFlag.AlignCenter)
@@ -408,12 +408,15 @@ class CreateView(_Center):
 
     # validation
     def _name_changed(self) -> None:
+        from security_core import _RESERVED_NAMES
         n = self.name_edit.text()
         ok = bool(NAME_RE.match(n)) and ".." not in n
-        exists = n in self.ctl.operators()
-        self.name_edit.setProperty("invalid", "true" if (n and (not ok or exists)) else "false")
+        reserved = n.lower() in _RESERVED_NAMES
+        exists = any(u.lower() == n.lower() for u in self.ctl.operators()) if n else False
+        self.name_edit.setProperty("invalid", "true" if (n and (not ok or reserved or exists)) else "false")
         polish(self.name_edit)
-        self.name_msg.setText("" if not n or ok and not exists else
+        self.name_msg.setText("" if not n or (ok and not reserved and not exists) else
+                              "That name is reserved and cannot be used." if reserved else
                               "That name already exists on this computer." if exists else
                               "Use letters, digits, dot, dash or underscore only (max 32).")
         self._update_next()
@@ -433,9 +436,15 @@ class CreateView(_Center):
         self._update_next()
 
     def _valid(self) -> bool:
+        from security_core import _RESERVED_NAMES
         if self.step == 0:
             n = self.name_edit.text()
-            return bool(NAME_RE.match(n)) and ".." not in n and n not in self.ctl.operators()
+            return (
+                bool(NAME_RE.match(n))
+                and ".." not in n
+                and n.lower() not in _RESERVED_NAMES
+                and not any(u.lower() == n.lower() for u in self.ctl.operators())
+            )
         if self.step == 1:
             if self._method == "nfc":
                 return self.ctl.reader_connected()

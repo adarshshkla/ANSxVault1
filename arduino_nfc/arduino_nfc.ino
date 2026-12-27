@@ -55,11 +55,14 @@ int8_t hexValue(char c) {
 }
 
 // Parse exactly `n` bytes of hex from `s`; returns the position after them, or NULL if malformed.
+// Checks each nibble sequentially so an odd-length string never reads past the NUL terminator.
 const char *parseHex(const char *s, uint8_t *out, uint8_t n) {
   for (uint8_t i = 0; i < n; i++) {
-    int8_t hi = hexValue(s[2 * i]), lo = hexValue(s[2 * i + 1]);
-    if (hi < 0 || lo < 0) return NULL;
-    out[i] = (hi << 4) | lo;
+    int8_t hi = hexValue(s[2 * i]);
+    if (hi < 0) return NULL;
+    int8_t lo = hexValue(s[2 * i + 1]);
+    if (lo < 0) return NULL;
+    out[i] = (uint8_t)((hi << 4) | lo);
   }
   return s + 2 * n;
 }
@@ -91,6 +94,10 @@ char openSector(const uint8_t *want, uint8_t *key) {
 
 // ── protocol v2 ─────────────────────────────────────────────────────────────────────────────────
 void cmdUid(const char *arg) {
+  if (!arg || !*arg) { Serial.println(F("ERROR: Bad command")); return; }
+  for (const char *q = arg; *q; q++) {
+    if (*q < '0' || *q > '9') { Serial.println(F("ERROR: Bad command")); return; }
+  }
   long ms = atol(arg);
   if (ms <= 0 || ms > 60000) ms = 60000;
   if (selectCard((uint16_t)ms)) {
@@ -219,6 +226,12 @@ void loop() {
   }
   line[n] = '\0';
   if (overflow) {
+    // Drain any remaining bytes up to newline within timeout so overlong input isn't parsed as a second command.
+    unsigned long drainStart = millis();
+    while ((unsigned long)(millis() - drainStart) < 100UL) {
+      if (!Serial.available()) { delay(1); continue; }
+      if (Serial.read() == '\n') break;
+    }
     secureWipe(line, sizeof(line));
     Serial.println(F("ERROR: Line too long"));
     return;

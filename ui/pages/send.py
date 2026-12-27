@@ -176,9 +176,9 @@ class SendPage(Page):
         rl.addWidget(self.rv_fp)
         self.trust_banner = Banner("", "warning", "I verified it", self._verify_now)
         rl.addWidget(self.trust_banner)
-        self.sealed_chk = QCheckBox("Hide my identity from the relay (Sealed Sender)")
+        self.sealed_chk = QCheckBox("Send anonymously (Sealed Sender)")
         self.sealed_chk.setToolTip(
-            "Uploads anonymously using their delivery token. The relay cannot see who sent the file "
+            "Uploads anonymously using their delivery token. The transport service cannot see who sent the file "
             "(so delivery status is not tracked in Sent); the recipient still verifies your cryptographic signature."
         )
         self.sealed_chk.hide()

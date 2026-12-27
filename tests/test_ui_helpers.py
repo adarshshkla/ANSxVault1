@@ -134,9 +134,9 @@ def test_window_title_shows_what_is_waiting():
     from ui.main_window import MainWindow
     win = MainWindow(AppController())
     win._set_waiting(2)
-    assert win.windowTitle() == "A.N.Sx Vault (2 waiting)" and win.nav["inbox"].badge() == 2
+    assert win.windowTitle() == "ENTANGLE (2 waiting)" and win.nav["inbox"].badge() == 2
     win._set_waiting(0)
-    assert win.windowTitle() == "A.N.Sx Vault"
+    assert win.windowTitle() == "ENTANGLE"
 
 
 def test_status_pills_and_new_file_toast_lead_somewhere():

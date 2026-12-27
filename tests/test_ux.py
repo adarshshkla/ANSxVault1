@@ -644,19 +644,16 @@ def test_dragging_files_over_the_window_says_what_dropping_them_does(tmp_path):
 
 
 def test_your_badge_in_the_sidebar_shows_the_connection_and_its_tooltip_says_where():
-    from urllib.parse import urlparse
-    import relay_config
     win = MainWindow(AppController())
     win.show()
     win._relay_state("online", "Connected")
     assert win.chip_avatar._presence == "success"
-    host = urlparse(relay_config.get_relay_url()).hostname
-    assert f"Connected to {host} since " in win.relay_pill.toolTip()
+    assert "End-to-end encrypted connection active since " in win.relay_pill.toolTip()
     since = win._relay_since
     win._relay_state("online", "Connected")                          # still online: "since" does not move
     assert win._relay_since == since
-    win._relay_state("connecting", "Connecting to the relay…")
-    assert win.chip_avatar._presence == "info" and "Connecting to" in win.chip_avatar.toolTip()
+    win._relay_state("connecting", "Connecting securely…")
+    assert win.chip_avatar._presence == "info" and "Connecting securely" in win.chip_avatar.toolTip()
     assert not win.chip_avatar.grab().isNull()                        # the dot paints
     win.close()
 
@@ -902,7 +899,7 @@ def test_a_persons_details_say_when_you_last_sent_them_a_file(signed_in):
     win.go("contacts")
     page = win.pages["contacts"]
     page.select("sam_contact")
-    assert page.d_src.text() == "Found on the relay · you last sent them a file 2 h ago"
+    assert page.d_src.text() == "Synced automatically · Key Transparency · you last sent them a file 2 h ago"
     ctl.outbox = []
 
 

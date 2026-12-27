@@ -429,7 +429,9 @@ def test_relay_key_transparency_log_and_tamper_detection(tmp_path):
     s.bind(("127.0.0.1", 0))
     port = s.getsockname()[1]
     s.close()
-    srv = uvicorn.Server(uvicorn.Config(create_app(cfg), host="127.0.0.1", port=port, log_level="warning", ws="none"))
+    srv = uvicorn.Server(uvicorn.Config(
+        create_app(cfg), host="127.0.0.1", port=port, log_level="warning", ws="none", proxy_headers=False,
+    ))
     threading.Thread(target=srv.run, daemon=True).start()
     url = f"http://127.0.0.1:{port}"
     for _ in range(100):
@@ -551,7 +553,9 @@ def test_relay_tier1_signed_kt_rollback_rotation_revocation_prekeys_and_sealed_s
     s.bind(("127.0.0.1", 0))
     port = s.getsockname()[1]
     s.close()
-    srv = uvicorn.Server(uvicorn.Config(create_app(cfg), host="127.0.0.1", port=port, log_level="warning", ws="none"))
+    srv = uvicorn.Server(uvicorn.Config(
+        create_app(cfg), host="127.0.0.1", port=port, log_level="warning", ws="none", proxy_headers=False,
+    ))
     threading.Thread(target=srv.run, daemon=True).start()
     url = f"http://127.0.0.1:{port}"
     for _ in range(100):
@@ -722,7 +726,9 @@ def test_relay_round3_dos_and_kt_pq_commitment(tmp_path, monkeypatch):
     s.bind(("127.0.0.1", 0))
     port = s.getsockname()[1]
     s.close()
-    srv = uvicorn.Server(uvicorn.Config(create_app(cfg), host="127.0.0.1", port=port, log_level="warning", ws="none"))
+    srv = uvicorn.Server(uvicorn.Config(
+        create_app(cfg), host="127.0.0.1", port=port, log_level="warning", ws="none", proxy_headers=False,
+    ))
     threading.Thread(target=srv.run, daemon=True).start()
     url = f"http://127.0.0.1:{port}"
     for _ in range(100):
@@ -828,7 +834,9 @@ def test_category_a_edge_cases_regression(tmp_path, monkeypatch):
     s.bind(("127.0.0.1", 0))
     port = s.getsockname()[1]
     s.close()
-    srv = uvicorn.Server(uvicorn.Config(create_app(cfg), host="127.0.0.1", port=port, log_level="warning", ws="none"))
+    srv = uvicorn.Server(uvicorn.Config(
+        create_app(cfg), host="127.0.0.1", port=port, log_level="warning", ws="none", proxy_headers=False,
+    ))
     threading.Thread(target=srv.run, daemon=True).start()
     url = f"http://127.0.0.1:{port}"
     for _ in range(100):
@@ -1051,7 +1059,9 @@ def test_final_14_hardening_invariants_regression(tmp_path, monkeypatch):
     s.bind(("127.0.0.1", 0))
     port = s.getsockname()[1]
     s.close()
-    srv = uvicorn.Server(uvicorn.Config(create_app(cfg), host="127.0.0.1", port=port, log_level="warning", ws="none"))
+    srv = uvicorn.Server(uvicorn.Config(
+        create_app(cfg), host="127.0.0.1", port=port, log_level="warning", ws="none", proxy_headers=False,
+    ))
     threading.Thread(target=srv.run, daemon=True).start()
     url = f"http://127.0.0.1:{port}"
     for _ in range(100):
@@ -1131,7 +1141,9 @@ def test_last_audit_5_fixes_regression(tmp_path, monkeypatch):
     s.bind(("127.0.0.1", 0))
     port = s.getsockname()[1]
     s.close()
-    srv = uvicorn.Server(uvicorn.Config(create_app(cfg), host="127.0.0.1", port=port, log_level="warning", ws="none"))
+    srv = uvicorn.Server(uvicorn.Config(
+        create_app(cfg), host="127.0.0.1", port=port, log_level="warning", ws="none", proxy_headers=False,
+    ))
     threading.Thread(target=srv.run, daemon=True).start()
     url = f"http://127.0.0.1:{port}"
     for _ in range(100):
@@ -1293,7 +1305,9 @@ def test_upgrades_1_2_4_compact_ansx_gui_rotation_revocation_sealed_sender(tmp_p
     s.bind(("127.0.0.1", 0))
     port = s.getsockname()[1]
     s.close()
-    srv = uvicorn.Server(uvicorn.Config(create_app(cfg), host="127.0.0.1", port=port, log_level="warning", ws="none"))
+    srv = uvicorn.Server(uvicorn.Config(
+        create_app(cfg), host="127.0.0.1", port=port, log_level="warning", ws="none", proxy_headers=False,
+    ))
     threading.Thread(target=srv.run, daemon=True).start()
     url = f"http://127.0.0.1:{port}"
     for _ in range(100):
@@ -1449,7 +1463,9 @@ def test_cross_os_and_deep_audit_hardening_regression(tmp_path, monkeypatch):
     s.bind(("127.0.0.1", 0))
     port = s.getsockname()[1]
     s.close()
-    srv = uvicorn.Server(uvicorn.Config(create_app(cfg), host="127.0.0.1", port=port, log_level="warning", ws="none"))
+    srv = uvicorn.Server(uvicorn.Config(
+        create_app(cfg), host="127.0.0.1", port=port, log_level="warning", ws="none", proxy_headers=False,
+    ))
     threading.Thread(target=srv.run, daemon=True).start()
     url = f"http://127.0.0.1:{port}"
     for _ in range(100):
@@ -1503,3 +1519,298 @@ def test_cross_os_and_deep_audit_hardening_regression(tmp_path, monkeypatch):
                 relay_config.normalize(bad_url)
     finally:
         srv.should_exit = True
+
+
+def test_pass1_defensive_audit_regressions(tmp_path, monkeypatch):
+    """Targeted regression tests for every vulnerability fixed in the full defensive audit pass:
+      1. check_storage.py blocks http://localhost.evil.com SSRF & HTTP-check prefix bypass (and pins IP).
+      2. relay_client.verify_transparency_log fails closed when STH checkpoint_sig / relay_pub is stripped.
+      3. web3_bridge.fetch_public_key & resolve_trusted_public_key enforce revocation and never fail-open KT.
+      4. relay/server.py RateLimiter caps memory strictly under high-cardinality IP flood + Config bounds.
+      5. shatter_engine.cpp rejects NULL C-ABI pointers safely and enforces 64-slot mlock KV cap.
+      6. ui/theme.py stores cache images in private 0700 vault_home/cache/ui (never shared /tmp).
+      7. cloud_dispatcher.build_target rejects embedded credentials/query/fragment/control chars & '..' prefix.
+      8. run_relay.resolve_via_public_dns rejects private/loopback/metadata IPs & blocks HTTP redirects.
+      9. platform_secret._from_file refuses symlinks; ui.widgets.Pill uses PlainText format.
+    """
+    import ctypes
+    import io
+    import urllib.error
+    import check_storage
+    import cloud_dispatcher
+    import paths
+    import platform_secret
+    import run_relay
+    import uvicorn
+    from relay.server import Config, RateLimiter, create_app
+    from relay_client import RelayClient
+
+    monkeypatch.setattr(SecurityCore, "_publish_identity", classmethod(lambda cls, *a, **k: None))
+
+    # 1. check_storage.py blocks prefix-bypass SSRF (`http://localhost.evil.com/...` & `http://127.0.0.1.evil.com/...`)
+    for evil_url in (
+        "http://localhost.evil.com/bucket/obj?X-Amz-Signature=abc",
+        "http://127.0.0.1.attacker.example/bucket/obj?X-Amz-Signature=abc",
+    ):
+        class _EvilPresignS3:
+            def put_object(self, **kw): return {}
+            def generate_presigned_url(self, *a, **kw): return evil_url
+            def delete_object(self, **kw): return {}
+
+        monkeypatch.setattr(cloud_dispatcher, "_make_client", lambda _t, _c=_EvilPresignS3: _c())
+        ok_st, msgs_st = check_storage.run_checks({"name": "evil", "bucket": "b"})
+        assert ok_st is False
+        assert any("plain http://" in m or "SSRF guard" in m for _, m in msgs_st)
+
+    # 2. verify_transparency_log fails closed when STH signature or relay_pub is stripped
+    data_dir = str(tmp_path / "pass1_relay")
+    cfg = Config(data_dir=data_dir, register_per_ip_hour=100)
+    s = socket.socket()
+    s.bind(("127.0.0.1", 0))
+    port = s.getsockname()[1]
+    s.close()
+    srv = uvicorn.Server(uvicorn.Config(
+        create_app(cfg), host="127.0.0.1", port=port, log_level="warning", ws="none", proxy_headers=False,
+    ))
+    threading.Thread(target=srv.run, daemon=True).start()
+    url = f"http://127.0.0.1:{port}"
+    for _ in range(100):
+        try:
+            requests.get(url + "/", timeout=0.2)
+            break
+        except requests.RequestException:
+            time.sleep(0.05)
+
+    try:
+        # Check DB and KT key permissions on POSIX
+        if os.name == "posix":
+            assert (os.stat(os.path.join(data_dir, "relay.db")).st_mode & 0o777) == 0o600
+            assert (os.stat(os.path.join(data_dir, "kt_signing_key.pem")).st_mode & 0o777) == 0o600
+
+        priv_u, pub_u = _rsa_pair()
+        cu = RelayClient(url, "SthUser", priv_u, retries=0)
+        cu.register(pub_u)
+        pin_file = str(tmp_path / "sth_pins.json")
+        ok, cnt, _ = cu.verify_transparency_log(pin_store_path=pin_file)
+        assert ok is True and cnt == 1
+
+        # Stripping checkpoint_sig & relay_pub must FAIL CLOSED
+        orig_head = cu.transparency_head
+        monkeypatch.setattr(cu, "transparency_head", lambda: {k: v for k, v in orig_head().items() if k not in ("checkpoint_sig", "relay_pub")})
+        ok_stripped, _, _ = cu.verify_transparency_log(pin_store_path=pin_file)
+        assert ok_stripped is False
+
+        # Stripping only checkpoint_sig must FAIL CLOSED even with no pin file
+        monkeypatch.setattr(cu, "transparency_head", lambda: {k: v for k, v in orig_head().items() if k != "checkpoint_sig"})
+        ok_nosig, _, _ = cu.verify_transparency_log()
+        assert ok_nosig is False
+        monkeypatch.setattr(cu, "transparency_head", orig_head)
+
+        # 3. web3_bridge.fetch_public_key rejects revoked identity; _verify_kt_pq_commitment never fails open
+        cu.revoke_identity()
+        monkeypatch.setattr(relay_config, "get_relay_url", lambda: url)
+        bridge = web3_bridge.ANSXWeb3Engine()
+        with pytest.raises(ValueError, match="REVOKED"):
+            bridge.fetch_public_key("SthUser")
+
+        # Pointing to unreachable relay makes _verify_kt_pq_commitment fail closed (False), never True
+        monkeypatch.setattr(relay_config, "get_relay_url", lambda: "http://127.0.0.1:9")
+        assert bridge._verify_kt_pq_commitment("SthUser", "AA" * 32) is False
+    finally:
+        srv.should_exit = True
+
+    # 4. RateLimiter strictly caps tracked key cardinality (prevents OOM DoS) + Config.from_env bounds
+    rl = RateLimiter(max_keys=128)
+    for i in range(500):
+        assert rl.allow(f"ip:{i}", limit=10, window=3600) is True
+    assert len(rl._hits) <= 128
+
+    monkeypatch.setenv("ANSX_CHUNK_KB", "0")
+    monkeypatch.setenv("ANSX_TTL_HOURS", "-5")
+    bounded_cfg = Config.from_env()
+    assert bounded_cfg.chunk_size >= 1024
+    assert bounded_cfg.ttl_seconds >= 60
+
+    # 5. shatter_engine.cpp NULL C-ABI pointer safety & 64-slot mlock KV store cap
+    if engine.available():
+        lib = engine._get()
+        assert lib.run_shatter_engine_to(None, b"/tmp", b"k", b"") < 0
+        assert lib.run_shatter_engine_to(b"/tmp/none", None, b"k", b"") < 0
+        assert lib.unshatter_engine(None, b"/tmp/out", b"k", b"") < 0
+        assert lib.unshatter_engine(b"/tmp/none", None, b"k", b"") < 0
+        if engine.kv_available():
+            engine.kv_wipe_all()
+            try:
+                for i in range(64):
+                    engine.kv_store(f"slot_{i}", b"secret")
+                # Overwriting an existing slot still succeeds
+                engine.kv_store("slot_0", b"updated")
+                # 65th distinct slot is rejected
+                with pytest.raises(engine.EngineError):
+                    engine.kv_store("slot_overflow", b"secret")
+            finally:
+                engine.kv_wipe_all()
+
+    # 6. ui/theme.py caches tiles inside private vault_home/cache/ui (never shared /tmp) + Pill PlainText
+    pytest.importorskip("PyQt6")
+    from PyQt6.QtCore import Qt
+    from PyQt6.QtWidgets import QApplication
+    from ui import theme as ui_theme
+    from ui.widgets import Pill
+    _app = QApplication.instance() or QApplication([])
+    cdir = ui_theme._ui_cache_dir()
+    assert os.path.abspath(cdir).startswith(os.path.abspath(paths.vault_home()))
+    if os.name == "posix":
+        assert (os.stat(cdir).st_mode & 0o777) == 0o700
+    p_widget = Pill("<b>untrusted</b>", "info")
+    assert p_widget.textFormat() == Qt.TextFormat.PlainText
+
+    # 7. cloud_dispatcher.build_target rejects credentials, query, fragment, control chars & '..' prefix
+    for bad_ep in (
+        "https://user:pass@s3.example.com",
+        "https://s3.example.com?x=1",
+        "https://s3.example.com#frag",
+        "https://s3.example.com\nX: 1",
+    ):
+        with pytest.raises(ValueError):
+            cloud_dispatcher.build_target("custom", "n", "b", "ak", "sk", endpoint_url=bad_ep)
+    with pytest.raises(ValueError, match="prefix"):
+        cloud_dispatcher.build_target("s3", "n", "b", "ak", "sk", region="us-east-1", prefix="../escape/")
+
+    # 8. run_relay.resolve_via_public_dns rejects private/loopback/metadata IPs
+    class _FakeResp(io.BytesIO):
+        def __enter__(self): return self
+        def __exit__(self, *a): pass
+
+    monkeypatch.setattr(
+        run_relay, "_no_redirect_open",
+        lambda req, timeout=8: _FakeResp(json.dumps({"Answer": [{"type": 1, "data": "169.254.169.254"}, {"type": 1, "data": "127.0.0.1"}]}).encode()),
+    )
+    assert run_relay.resolve_via_public_dns("spoof.example") == ""
+    monkeypatch.setattr(
+        run_relay, "_no_redirect_open",
+        lambda req, timeout=8: _FakeResp(json.dumps({"Answer": [{"type": 1, "data": "93.184.216.34"}]}).encode()),
+    )
+    assert run_relay.resolve_via_public_dns("valid.example") == "93.184.216.34"
+
+    # 9. platform_secret._from_file refuses symlinks on POSIX
+    if os.name == "posix":
+        sym_home = tmp_path / "sym_ps"
+        sym_home.mkdir(mode=0o700)
+        target_f = tmp_path / "real_target.txt"
+        target_f.write_text("dummy")
+        os.symlink(str(target_f), str(sym_home / "platform.secret"))
+        monkeypatch.setattr(platform_secret, "BASE_DIR", str(sym_home))
+        with pytest.raises(OSError):
+            platform_secret._from_file()
+
+
+def test_owasp_tcasvs_asvs5_sbom_regressions(tmp_path, monkeypatch, caplog):
+    """Regression tests for OWASP TCASVS V4, OWASP ASVS 5.0 V4/V14/V17, and CycloneDX 1.5 SBOM:
+      1. Native engine load-time SHA-256 verification rejects tampered libraries BEFORE `ctypes.CDLL()`.
+      2. Missing manifest fails closed when `ANSX_REQUIRE_ENGINE_HASH=1`.
+      3. Relay attaches strict ASVS 5.0 HTTP security headers to 200 and 401 responses + HSTS only on trusted HTTPS.
+      4. Relay emits structured `[AUDIT]` security logs on auth failure and sensitive mutations without leaking secrets.
+      5. `generate_sbom.py` emits valid OWASP CycloneDX 1.5 JSON covering all 41 requirements.lock packages + native engine.
+    """
+    import ctypes
+    import logging
+    import build_engine
+    import generate_sbom
+    import uvicorn
+    from relay.server import Config, create_app
+
+    # 1 & 2. Native engine load-time SHA-256 integrity verification (OWASP TCASVS V4)
+    fake_lib = tmp_path / "libfake.dylib"
+    fake_lib.write_bytes(b"\xcf\xfa\xed\xfe" + b"\x00" * 64)
+    manifest = build_engine.write_checksum(str(fake_lib))
+    assert os.path.isfile(manifest)
+    # Matching digest passes verification cleanly
+    engine._verify_library_integrity(str(fake_lib))
+
+    # 1-byte tamper MUST fail closed BEFORE ctypes.CDLL is ever invoked
+    cdll_called = []
+    monkeypatch.setattr(ctypes, "CDLL", lambda p: cdll_called.append(p))
+    raw = bytearray(fake_lib.read_bytes())
+    raw[-1] ^= 0x01
+    fake_lib.write_bytes(bytes(raw))
+    with pytest.raises(engine.EngineError, match="SHA-256 mismatch"):
+        engine.load_library(str(fake_lib))
+    assert cdll_called == [], "ctypes.CDLL must never be invoked on a tampered native library!"
+
+    # Missing manifest fails closed when ANSX_REQUIRE_ENGINE_HASH=1
+    os.remove(manifest)
+    monkeypatch.setenv("ANSX_REQUIRE_ENGINE_HASH", "1")
+    with pytest.raises(engine.EngineError, match="integrity manifest missing"):
+        engine.load_library(str(fake_lib))
+    monkeypatch.delenv("ANSX_REQUIRE_ENGINE_HASH", raising=False)
+
+    # 3 & 4. Relay HTTP security headers & structured [AUDIT] logs (OWASP ASVS 5.0 V4/V14/V17)
+    data_dir = str(tmp_path / "headers_relay")
+    cfg = Config(data_dir=data_dir, register_per_ip_hour=100)
+    s = socket.socket()
+    s.bind(("127.0.0.1", 0))
+    port = s.getsockname()[1]
+    s.close()
+    srv = uvicorn.Server(uvicorn.Config(
+        create_app(cfg), host="127.0.0.1", port=port, log_level="warning", ws="none", proxy_headers=False,
+    ))
+    threading.Thread(target=srv.run, daemon=True).start()
+    url = f"http://127.0.0.1:{port}"
+    for _ in range(100):
+        try:
+            requests.get(url + "/", timeout=0.2)
+            break
+        except requests.RequestException:
+            time.sleep(0.05)
+
+    try:
+        caplog.set_level(logging.INFO, logger="ansx-relay")
+        r_ok = requests.get(url + "/v1/transparency/head", timeout=5)
+        assert r_ok.status_code == 200
+        assert r_ok.headers.get("x-content-type-options") == "nosniff"
+        assert r_ok.headers.get("x-frame-options") == "DENY"
+        assert r_ok.headers.get("cache-control") == "no-store"
+        assert r_ok.headers.get("pragma") == "no-cache"
+        assert r_ok.headers.get("referrer-policy") == "no-referrer"
+        assert "default-src 'none'" in (r_ok.headers.get("content-security-policy") or "")
+        assert r_ok.headers.get("cross-origin-resource-policy") == "same-origin"
+        assert "strict-transport-security" not in r_ok.headers  # plain HTTP without trusted proxy
+
+        # Spoofed X-Forwarded-Proto without ANSX_TRUST_PROXY=1 must NOT emit HSTS
+        r_spoof = requests.get(url + "/", headers={"X-Forwarded-Proto": "https"}, timeout=5)
+        assert "strict-transport-security" not in r_spoof.headers
+
+        # Trusted reverse proxy + X-Forwarded-Proto: https emits HSTS
+        monkeypatch.setenv("ANSX_TRUST_PROXY", "1")
+        r_hsts = requests.get(url + "/", headers={"X-Forwarded-Proto": "https"}, timeout=5)
+        assert "max-age=31536000" in (r_hsts.headers.get("strict-transport-security") or "")
+        monkeypatch.delenv("ANSX_TRUST_PROXY", raising=False)
+
+        # Unauthenticated request gets 401 WITH all security headers AND structured [AUDIT] log (no secret leak)
+        r_unauth = requests.get(
+            url + "/v1/identity/users",
+            headers={"X-ANSX-User": "Ghost", "X-ANSX-Ts": str(int(time.time())),
+                     "X-ANSX-Nonce": "0123456789abcdef0123", "X-ANSX-Sig": "SECRET_SIG_MUST_NOT_LOG"},
+            timeout=5,
+        )
+        assert r_unauth.status_code == 401
+        assert r_unauth.headers.get("x-content-type-options") == "nosniff"
+        assert r_unauth.headers.get("x-frame-options") == "DENY"
+        audit_lines = [rec.getMessage() for rec in caplog.records if "[AUDIT]" in rec.getMessage()]
+        assert any("event=auth_fail" in m and "reason=unknown_user" in m for m in audit_lines)
+        assert all("SECRET_SIG_MUST_NOT_LOG" not in m for m in audit_lines)
+    finally:
+        srv.should_exit = True
+
+    # 5. OWASP CycloneDX 1.5 SBOM generation covering all requirements.lock packages (41 core + 3 OS-scoped) + native engine
+    sbom = generate_sbom.build_cyclonedx_sbom()
+    assert sbom["bomFormat"] == "CycloneDX"
+    assert sbom["specVersion"] == "1.5"
+    pypi_comps = [c for c in sbom["components"] if str(c.get("purl", "")).startswith("pkg:pypi/")]
+    req_comps = [c for c in pypi_comps if c.get("scope") == "required"]
+    opt_comps = [c for c in pypi_comps if c.get("scope") == "optional"]
+    assert len(pypi_comps) == 44 and len(req_comps) == 41 and len(opt_comps) == 3
+    assert all(c.get("hashes") and c["hashes"][0]["alg"] == "SHA-256" and len(c["hashes"][0]["content"]) == 64 for c in pypi_comps)
+    native_names = {c["name"] for c in sbom["components"] if not str(c.get("purl", "")).startswith("pkg:pypi/")}
+    assert {"libshatter", "openssl", "zlib"} <= native_names

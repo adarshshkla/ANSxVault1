@@ -146,7 +146,7 @@ def _facts(app_version: str) -> list[tuple[str, str]]:
 
 def build_report(dest: str, app_version: str = "?", relay_state: str = "") -> str:
     """Write the support report zip to `dest` and return its path."""
-    lines = ["A.N.Sx Vault support report", "=" * 27, "",
+    lines = ["ENTANGLE support report", "=" * 27, "",
              "This report has no private keys, passphrases, file contents or storage secrets.", ""]
     facts = _facts(app_version)
     if relay_state:

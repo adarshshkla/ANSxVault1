@@ -321,3 +321,25 @@ def test_the_card_secret_never_reaches_the_log(monkeypatch, caplog):
         assert b.read_payload_from_tag(timeout=1) == "TopSecretCard123"
     assert "TopSecretCard123" not in caplog.text and b"TopSecretCard123".hex().upper() not in caplog.text
     assert "DATA:<hidden>" in caplog.text
+
+
+def test_non_resetting_board_is_identified_via_version_probe(monkeypatch):
+    """Boards that don't auto-reset on serial open (ESP32 / CH340 / CP2102) stay silent until VERSION is sent."""
+    class SilentUntilProbed(Firmware2):
+        def __init__(self):
+            super().__init__(Card("11223344"))
+            self.timeout = 0.5
+
+        def readline(self):
+            if self.out:
+                return (self.out.pop(0) + "\n").encode()
+            __import__("time").sleep(0.05)
+            return b""
+
+    fake = SilentUntilProbed()
+    monkeypatch.setattr(nfc_serial, "find_reader_port", lambda: "/dev/cu.usbserial-10")
+    monkeypatch.setattr(nfc_serial.serial, "Serial", lambda port, baud, timeout=0.5: fake)
+    b = nfc_serial.HardwareNFCBridge()
+    assert b.is_connected() is True
+    assert b.proto == 2
+    assert "VERSION" in fake.sent

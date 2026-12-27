@@ -31,7 +31,7 @@ import secrets
 import sqlite3
 import threading
 import time
-from collections import defaultdict, deque
+from collections import OrderedDict, deque
 from contextlib import asynccontextmanager, contextmanager
 from dataclasses import dataclass
 from typing import Optional
@@ -70,13 +70,18 @@ class Config:
     @classmethod
     def from_env(cls) -> "Config":
         e = os.environ
+        max_tr = max(1024, min(2 * 1024 ** 3, int(float(e.get("ANSX_MAX_TRANSFER_MB", 128)) * 1024 * 1024)))
+        user_q = max(max_tr, min(64 * 1024 ** 3, int(float(e.get("ANSX_USER_QUOTA_MB", 512)) * 1024 * 1024)))
+        total_q = max(user_q, min(1024 * 1024 ** 3, int(float(e.get("ANSX_TOTAL_STORAGE_MB", 4096)) * 1024 * 1024)))
+        ttl = max(60, min(365 * 24 * 3600, int(float(e.get("ANSX_TTL_HOURS", 168)) * 3600)))
+        chunk = max(1024, min(64 * 1024 * 1024, int(e.get("ANSX_CHUNK_KB", 256)) * 1024))
         return cls(
             data_dir=e.get("ANSX_RELAY_DATA", "relay_data"),
-            max_transfer_bytes=int(float(e.get("ANSX_MAX_TRANSFER_MB", 128)) * 1024 * 1024),
-            user_quota_bytes=int(float(e.get("ANSX_USER_QUOTA_MB", 512)) * 1024 * 1024),
-            max_total_storage_bytes=int(float(e.get("ANSX_TOTAL_STORAGE_MB", 4096)) * 1024 * 1024),
-            ttl_seconds=int(float(e.get("ANSX_TTL_HOURS", 168)) * 3600),
-            chunk_size=int(e.get("ANSX_CHUNK_KB", 256)) * 1024,
+            max_transfer_bytes=max_tr,
+            user_quota_bytes=user_q,
+            max_total_storage_bytes=total_q,
+            ttl_seconds=ttl,
+            chunk_size=chunk,
         )
 
 
@@ -104,10 +109,13 @@ def verify_signature(public_pem: str, message: bytes, sig_b64: str) -> bool:
 
 
 class RateLimiter:
-    """Sliding-window limiter (in-process; run a single worker)."""
+    """Bounded sliding-window limiter (in-process; run a single worker). Caps tracked keys to prevent OOM DoS."""
 
-    def __init__(self):
-        self._hits: dict[str, deque] = defaultdict(deque)
+    MAX_KEYS = 16_384
+
+    def __init__(self, max_keys: int = MAX_KEYS):
+        self._hits: OrderedDict[str, deque] = OrderedDict()
+        self._max_keys = max(64, int(max_keys))
         self._lock = threading.Lock()
 
     def allow(self, key: str, limit: int, window: int = 3600) -> bool:
@@ -120,7 +128,14 @@ class RateLimiter:
                         dq.popleft()
                     if not dq:
                         del self._hits[k]
-            q = self._hits[key]
+            if key in self._hits:
+                q = self._hits[key]
+                self._hits.move_to_end(key)
+            else:
+                while len(self._hits) >= self._max_keys:
+                    self._hits.popitem(last=False)
+                q = deque()
+                self._hits[key] = q
             while q and q[0] < now - window:
                 q.popleft()
             if len(q) >= limit:
@@ -145,7 +160,8 @@ def create_app(cfg: Optional[Config] = None) -> FastAPI:
     limiter = RateLimiter()
 
     def _create_part_file(path: str, size: int) -> None:
-        fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+        flags = os.O_WRONLY | os.O_CREAT | os.O_TRUNC | getattr(os, "O_NOFOLLOW", 0)
+        fd = os.open(path, flags, 0o600)
         with os.fdopen(fd, "wb") as f:
             f.truncate(size)
 
@@ -236,11 +252,18 @@ def create_app(cfg: Optional[Config] = None) -> FastAPI:
             _init.commit()
     finally:
         _init.close()
+    if os.name == "posix" and os.path.exists(db_path):
+        try:
+            os.chmod(db_path, 0o600)
+        except OSError:
+            pass
 
     # Persistent Ed25519 signing key for Key Transparency Signed Tree Heads (STH).
     from cryptography.hazmat.primitives.asymmetric import ed25519 as _ed25519
     kt_key_path = os.path.join(cfg.data_dir, "kt_signing_key.pem")
     if os.path.exists(kt_key_path):
+        if os.path.islink(kt_key_path):
+            raise RuntimeError("Refusing to load kt_signing_key.pem through a symbolic link.")
         with open(kt_key_path, "rb") as _kf:
             kt_priv = serialization.load_pem_private_key(_kf.read(), password=None)
     else:
@@ -248,9 +271,18 @@ def create_app(cfg: Optional[Config] = None) -> FastAPI:
         kt_pem = kt_priv.private_bytes(
             serialization.Encoding.PEM, serialization.PrivateFormat.PKCS8, serialization.NoEncryption()
         )
-        _fd = os.open(kt_key_path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
-        with os.fdopen(_fd, "wb") as _kf:
-            _kf.write(kt_pem)
+        _kt_tmp = f"{kt_key_path}.tmp.{secrets.token_hex(6)}"
+        try:
+            _fd = os.open(_kt_tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+            with os.fdopen(_fd, "wb") as _kf:
+                _kf.write(kt_pem)
+            os.replace(_kt_tmp, kt_key_path)
+        finally:
+            if os.path.lexists(_kt_tmp):
+                try:
+                    os.unlink(_kt_tmp)
+                except OSError:
+                    pass
     kt_pub_b64 = base64.b64encode(
         kt_priv.public_key().public_bytes(serialization.Encoding.Raw, serialization.PublicFormat.Raw)
     ).decode()
@@ -376,18 +408,35 @@ def create_app(cfg: Optional[Config] = None) -> FastAPI:
             chunks.append(chunk)
         return b"".join(chunks)
 
+    def _audit(event: str, *, warn: bool = False, **fields) -> None:
+        """Emit structured, newline-sanitized security audit logs (never include secrets/signatures/tokens)."""
+        def _clean(val) -> str:
+            s = str(val).replace("\r", " ").replace("\n", " ").replace("\t", " ").strip()
+            return s[:128]
+
+        kv = " ".join(f"{k}={_clean(v)}" for k, v in fields.items() if v not in (None, ""))
+        msg = f"[AUDIT] event={_clean(event)}" + (f" {kv}" if kv else "")
+        if warn:
+            logger.warning("%s", msg)
+        else:
+            logger.info("%s", msg)
+
     # ── authentication ───────────────────────────────────────────────────────
     async def authenticate(request: Request, public_pem: Optional[str] = None,
                            max_body_bytes: int = 65536, prefetched_body: Optional[bytes] = None) -> tuple[str, bytes]:
         """Returns (username, body). `public_pem` is given only for self-signed registration."""
         h = request.headers
+        ip = _client_ip(request)
         user, ts, nonce, sig = (h.get("x-ansx-user", ""), h.get("x-ansx-ts", ""),
                                 h.get("x-ansx-nonce", ""), h.get("x-ansx-sig", ""))
         if not (NAME_RE.match(user) and ts.isdigit() and NONCE_RE.match(nonce) and sig):
+            _audit("auth_fail", warn=True, reason="malformed_headers", ip=ip, path=request.url.path)
             raise HTTPException(401, "Missing or malformed authentication headers.")
         if user.lower() in RESERVED_NAMES:
+            _audit("auth_fail", warn=True, reason="reserved_username", user=user, ip=ip, path=request.url.path)
             raise HTTPException(403, "Reserved username.")
         if abs(time.time() - int(ts)) > cfg.clock_skew:
+            _audit("auth_fail", warn=True, reason="clock_skew", user=user, ip=ip, path=request.url.path)
             raise HTTPException(401, "Timestamp outside the allowed window (check your clock).")
         body = prefetched_body if prefetched_body is not None else await read_bounded_body(request, max_body_bytes)
         target = request.url.path + (("?" + request.url.query) if request.url.query else "")
@@ -397,16 +446,20 @@ def create_app(cfg: Optional[Config] = None) -> FastAPI:
             with db(readonly=True) as c:
                 row = c.execute("SELECT public_key, status FROM identities WHERE username=?", (user,)).fetchone()
             if not row:
+                _audit("auth_fail", warn=True, reason="unknown_user", user=user, ip=ip, path=request.url.path)
                 raise HTTPException(401, "Unknown user.")
             if row["status"] != "active":
+                _audit("auth_fail", warn=True, reason="revoked_user", user=user, ip=ip, path=request.url.path)
                 raise HTTPException(403, "This identity has been revoked.")
             public_pem = row["public_key"]
         if not await asyncio.to_thread(verify_signature, public_pem, msg, sig):
+            _audit("auth_fail", warn=True, reason="bad_signature", user=user, ip=ip, path=request.url.path)
             raise HTTPException(401, "Bad signature.")
         with db() as c:   # only AFTER the signature is valid, so strangers cannot flood the table
             try:
                 c.execute("INSERT INTO nonces(nonce, exp) VALUES (?,?)", (nonce, int(time.time()) + 2 * cfg.clock_skew + 60))
             except sqlite3.IntegrityError:
+                _audit("auth_fail", warn=True, reason="nonce_replay", user=user, ip=ip, path=request.url.path)
                 raise HTTPException(401, "Replayed request.")
             c.execute("UPDATE identities SET last_seen=? WHERE username=?", (int(time.time()), user))
         return user, body
@@ -461,6 +514,46 @@ def create_app(cfg: Optional[Config] = None) -> FastAPI:
     app = FastAPI(title="ANSX Relay", version=VERSION, lifespan=lifespan)
     app.state.cleanup = cleanup
     app.state.cfg = cfg
+
+    _AUDIT_MUTATIONS = frozenset({
+        "/v1/identity/register",
+        "/v1/identity/rotate",
+        "/v1/identity/revoke",
+        "/v1/delivery-token",
+        "/v1/transfers/sealed",
+    })
+
+    @app.middleware("http")
+    async def _security_headers_and_audit(request: Request, call_next):
+        response = await call_next(request)
+        # OWASP ASVS 5.0 V4/V17 strict API response security headers
+        response.headers.setdefault("X-Content-Type-Options", "nosniff")
+        response.headers.setdefault("X-Frame-Options", "DENY")
+        response.headers.setdefault("Cache-Control", "no-store")
+        response.headers.setdefault("Pragma", "no-cache")
+        response.headers.setdefault("Referrer-Policy", "no-referrer")
+        response.headers.setdefault("Permissions-Policy", "geolocation=(), microphone=(), camera=()")
+        response.headers.setdefault("Content-Security-Policy", "default-src 'none'; frame-ancestors 'none'")
+        response.headers.setdefault("Cross-Origin-Resource-Policy", "same-origin")
+        is_https = request.url.scheme == "https"
+        if not is_https and os.environ.get("ANSX_TRUST_PROXY") == "1":
+            direct = request.client.host if request.client else ""
+            if _ip_in_nets(direct, _trusted_proxy_nets()):
+                xfp = request.headers.get("x-forwarded-proto", "").split(",")[0].strip().lower()
+                is_https = xfp == "https"
+        if is_https:
+            response.headers.setdefault("Strict-Transport-Security", "max-age=31536000; includeSubDomains")
+
+        # OWASP ASVS 5.0 V14 structured security event auditing (zero secrets logged)
+        st = response.status_code
+        path = request.url.path
+        if st == 429:
+            _audit("rate_limited", warn=True, ip=_client_ip(request), method=request.method, path=path, status=st)
+        elif request.method == "POST" and path in _AUDIT_MUTATIONS and 200 <= st < 300:
+            _audit("security_mutation", ip=_client_ip(request), method=request.method, path=path, status=st)
+        elif st == 422 and path.endswith("/complete"):
+            _audit("transfer_hash_mismatch", warn=True, ip=_client_ip(request), path=path, status=st)
+        return response
 
     # ── public ───────────────────────────────────────────────────────────────
     @app.get("/")

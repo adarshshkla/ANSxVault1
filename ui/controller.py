@@ -334,11 +334,18 @@ class AppController(QObject):
                 for p, raw in ((id_path, old_id_bytes), (dtok_path, old_dtok_bytes), (pk_path, old_pk_bytes)):
                     if raw is None:
                         continue
-                    tmp = p + ".rb"
-                    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
-                    with os.fdopen(fd, "wb") as rf:
-                        rf.write(raw)
-                    os.replace(tmp, p)
+                    tmp = f"{p}.rb.{secrets.token_hex(6)}"
+                    try:
+                        fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+                        with os.fdopen(fd, "wb") as rf:
+                            rf.write(raw)
+                        os.replace(tmp, p)
+                    finally:
+                        if os.path.lexists(tmp):
+                            try:
+                                os.unlink(tmp)
+                            except OSError:
+                                pass
                 SecurityCore.lock(name)
                 SecurityCore.verify_login(name, secret)
 
@@ -543,7 +550,20 @@ class AppController(QObject):
                 _ensure_delivery_token()
             return res
 
-        self._sync = transfer.SyncPoller(self.relay, on_start=_on_relay_start, on_poll=_replenish_prekeys)
+        def _periodic_maintenance() -> None:
+            _replenish_prekeys()
+            try:
+                if not self.relay:
+                    return
+                before = {c["operator"] for c in SecurityCore.list_contact_info()}
+                mesh.sync_global_contacts(skip_username=name, client=self.relay)
+                after = {c["operator"] for c in SecurityCore.list_contact_info()}
+                if after != before:
+                    self.contacts_changed.emit()
+            except Exception as exc:
+                logger.debug("Background directory sync skipped: %s", exc)
+
+        self._sync = transfer.SyncPoller(self.relay, on_start=_on_relay_start, on_poll=_periodic_maintenance)
         self._sync.inbox_updated.connect(self._on_inbox)
         self._sync.outbox_updated.connect(self._on_outbox)
         self._sync.new_items.connect(self._on_new)
@@ -718,7 +738,7 @@ class AppController(QObject):
         return ok
 
     def make_restore_job(self, entry: dict, out_path: Optional[str] = None) -> Job:
-        """Rebuild one of my own files. Default destination: Downloads/A.N.Sx Vault/<original name>."""
+        """Rebuild one of my own files. Default destination: Downloads/ENTANGLE/<original name>."""
         return self._make_rebuild_job(entry["ghost_map_path"], out_path, "restore",
                                       fallback_name=entry.get("original_filename", ""), expected_sender=self.operator)
 
@@ -983,7 +1003,7 @@ class AppController(QObject):
 
     # ── receiving ────────────────────────────────────────────────────────────
     def make_accept_job(self, item: dict, save_path: Optional[str] = None) -> Job:
-        """Download, verify and open an inbox item. Default destination: Downloads/A.N.Sx Vault/<original name>."""
+        """Download, verify and open an inbox item. Default destination: Downloads/ENTANGLE/<original name>."""
         ident = self.identity()
         client, private_pem, pq_private = self.relay, ident.get("private_key", ""), ident.get("pq_private_key", "")
         if client is None:

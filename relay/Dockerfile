@@ -4,7 +4,8 @@ RUN apt-get update && apt-get install -y --no-install-recommends g++ libssl-dev 
     && rm -rf /var/lib/apt/lists/*
 COPY shatter_engine.cpp /build/shatter_engine.cpp
 RUN c++ -std=c++17 -O2 -fPIC -fstack-protector-strong -D_FORTIFY_SOURCE=2 -Wl,-z,relro,-z,now -Wall -Wextra \
-    -shared /build/shatter_engine.cpp -o /build/libshatter.so -lcrypto -lz
+    -shared /build/shatter_engine.cpp -o /build/libshatter.so -lcrypto -lz \
+    && (cd /build && sha256sum libshatter.so > /build/libshatter.so.sha256)
 
 FROM python:3.12-slim-trixie
 WORKDIR /app
@@ -20,7 +21,9 @@ RUN pip install --no-cache-dir -r requirements.txt \
 COPY --chown=ansx:ansx relay /app/relay
 COPY --chown=ansx:ansx engine.py /app/engine.py
 COPY --from=builder --chown=ansx:ansx /build/libshatter.so /app/libshatter.so
+COPY --from=builder --chown=ansx:ansx /build/libshatter.so.sha256 /app/libshatter.so.sha256
 ENV ANSX_RELAY_DATA=/data
+ENV ANSX_REQUIRE_ENGINE_HASH=1
 VOLUME /data
 EXPOSE 8000
 USER ansx

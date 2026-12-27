@@ -42,10 +42,12 @@ def app():
 
 @pytest.fixture(scope="module")
 def env(live_relay, app):
+    prev_override = relay_config._override
     relay_config._override = None
     relay_config.set_relay_url(live_relay)
     SecurityCore._publish_identity = classmethod(lambda cls, *a, **k: None)
-    return live_relay
+    yield live_relay
+    relay_config._override = prev_override
 
 
 @pytest.fixture

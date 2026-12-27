@@ -229,7 +229,7 @@ class InboxPage(Page):
             return
         if self.ctl.relay_state == "connecting":
             self.inbox_empty.set_art("search")
-            self.inbox_empty.set_text("Checking for files…", "Asking the relay what is waiting for you. It takes a moment.")
+            self.inbox_empty.set_text("Checking for files…", "Checking securely for anything waiting for you.")
         else:
             self.inbox_empty.set_art("inbox")
             self.inbox_empty.set_text("Inbox is empty", f"People send you files by your name, {self.ctl.operator}. Share it "
@@ -265,7 +265,7 @@ class InboxPage(Page):
             self.d_pill.set("Sealed sender", "info")
             self.d_fp_label.hide()
             self.d_fp.hide()
-            b.set("Sender hidden from the relay (Sealed Sender). Their real identity and cryptographic signature will "
+            b.set("Sender hidden in transit (Sealed Sender). Their real identity and cryptographic signature will "
                   "be verified automatically when you accept and open.", "info")
             b._btn.hide()
             self.reply_btn.hide()

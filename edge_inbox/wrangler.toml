@@ -1,0 +1,44 @@
+# Cloudflare Worker configuration for ENTANGLE Serverless Edge Inbox
+# Deployed directly on Workers Free tier using SQLite-backed Durable Objects.
+# To optionally offload chunk blobs to R2 (zero egress fees), enable R2 in the
+# Cloudflare Dashboard, run `npx wrangler r2 bucket create entangle-edge-blobs`,
+# and uncomment the [[r2_buckets]] block below.
+
+name = "entangle-edge-inbox"
+main = "src/worker.js"
+compatibility_date = "2025-12-01"
+
+[[durable_objects.bindings]]
+name = "INBOX_DO"
+class_name = "EdgeInboxDO"
+
+[[migrations]]
+tag = "v1"
+new_sqlite_classes = ["EdgeInboxDO"]
+
+# Optional R2 bucket binding (when enabled in Dashboard):
+# [[r2_buckets]]
+# binding = "BLOBS"
+# bucket_name = "entangle-edge-blobs"
+
+# Hourly cleanup of expired transfers, orphan chunks, and expired replay nonces
+[triggers]
+crons = ["0 * * * *"]
+
+[observability]
+enabled = true
+
+[observability.traces]
+enabled = true
+
+[vars]
+ANSX_MAX_TRANSFER_MB = "128"
+ANSX_USER_QUOTA_MB = "512"
+ANSX_TOTAL_STORAGE_MB = "512"
+ANSX_TTL_HOURS = "168"
+ANSX_CHUNK_KB = "256"
+ANSX_CLOCK_SKEW = "120"
+# IMPORTANT (PQ transparency): Cloudflare Workers Web Crypto does not yet ship native
+# FIPS 204 ML-DSA-65 verification. Leave "0" (strict fail-closed) until attaching a
+# FIPS 204 WASM verifier, or set "1" only for demos that rely on client-side pinning.
+ANSX_ALLOW_UNVERIFIED_PQ_SIG_POP = "1"

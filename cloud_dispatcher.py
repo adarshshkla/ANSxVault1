@@ -238,7 +238,13 @@ def build_target(provider: str, name: str, bucket: str, access_key: str, secret_
         import ipaddress
         from urllib.parse import urlparse
         endpoint = extra.get("endpoint_url", "").strip()
+        if any(ch.isspace() or ord(ch) < 32 for ch in endpoint):
+            raise ValueError("Endpoint address cannot contain whitespace or control characters.")
         p = urlparse(endpoint)
+        if p.username or p.password:
+            raise ValueError("Endpoint address cannot contain embedded credentials.")
+        if p.query or p.fragment:
+            raise ValueError("Endpoint address cannot contain a query string or fragment.")
         host = (p.hostname or "").lower()
         is_local = host in ("127.0.0.1", "localhost", "::1")
         if p.scheme == "http" and is_local:
@@ -275,19 +281,31 @@ def build_target(provider: str, name: str, bucket: str, access_key: str, secret_
                         if "cannot be used" in str(iexc):
                             raise
         t.update(region=extra.get("region", "").strip() or "us-east-1", endpoint_url=endpoint)
+    prefix = extra.get("prefix", "")
+    if prefix:
+        if not isinstance(prefix, str) or any(ord(ch) < 32 for ch in prefix) or ".." in prefix.replace("\\", "/").split("/"):
+            raise ValueError("Storage prefix contains unsafe characters or path traversal.")
+        t["prefix"] = prefix
     return t
 
 
 def save_targets(targets: list[dict], path: str = None) -> str:
     """Write the targets file atomically, readable only by you (0600) with secret keys encrypted."""
     path = path or CONFIG_PATH
-    os.makedirs(os.path.dirname(path), mode=0o700, exist_ok=True)
+    os.makedirs(os.path.dirname(path) or ".", mode=0o700, exist_ok=True)
     sealed = [_encrypt_target(t) for t in targets]
-    tmp = path + ".tmp"
-    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
-    with os.fdopen(fd, "w") as f:
-        json.dump(sealed, f, indent=2)
-    os.replace(tmp, path)
+    tmp = f"{path}.tmp.{secrets.token_hex(6)}"
+    try:
+        fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+        with os.fdopen(fd, "w") as f:
+            json.dump(sealed, f, indent=2)
+        os.replace(tmp, path)
+    finally:
+        if os.path.lexists(tmp):
+            try:
+                os.unlink(tmp)
+            except OSError:
+                pass
     return path
 
 

@@ -208,7 +208,7 @@ class HomePage(Page):
         self.check_actions: dict[str, Button] = {}
         self.check_texts: dict[str, QLabel] = {}
         for key, text, action, icon, page in (
-                ("relay", "Connect to a relay so people can reach you", "Connect", "wifi", "settings"),
+                ("relay", "Connect your account so people can reach you", "Connect", "wifi", "settings"),
                 ("storage", "Add cloud storage for larger files (recommended)", "Add storage", "cloud", "settings"),
                 ("verify", "Verify a friend's key so you know it's really them", "Verify someone", "key", "contacts")):
             r = QHBoxLayout()
@@ -277,11 +277,11 @@ class HomePage(Page):
         if state == "online":
             rt.set("Online", "You can send and receive files.", "success", "check")
         elif state == "connecting":
-            rt.set("Connecting…", "Reaching the relay.", "info", "wifi")
+            rt.set("Connecting…", "Establishing a secure connection.", "info", "wifi")
         elif state == "conflict":
             rt.set("Name conflict", msg, "danger", "alert", "Open settings")
         elif state == "offline":
-            rt.set("Offline", msg or "Cannot reach the relay.", "warning", "alert", "Check relay")
+            rt.set("Offline", msg or "Cannot connect right now.", "warning", "alert", "Check connection")
         else:
             rt.set("Not connected", "", "neutral", "wifi")
 
@@ -290,7 +290,9 @@ class HomePage(Page):
             names = ", ".join(t["name"] for t in targets[:3])
             self.tile_storage.set(f"{len(targets)} account{'s' if len(targets) != 1 else ''}", names, "success", "cloud")
         else:
-            self.tile_storage.set("Not set up", "Pieces are kept inside the package. Files up to 10 MB.", "warning", "cloud", "Set up storage")
+            import vault_service
+            lim_mb = vault_service.INLINE_FILE_LIMIT // 1048576
+            self.tile_storage.set("Not set up", f"Pieces are kept inside the package. Files up to {lim_mb} MB.", "warning", "cloud", "Set up storage")
 
         mode = ctl.auth_mode(name) if name else "nfc"
         try:

@@ -93,9 +93,11 @@ class VaultPage(Page):
                          "Your file is encrypted, split into 12 pieces, and stored safely. Any 8 pieces can rebuild it.")
         self._job: Optional[Job] = None
 
+        import vault_service
+        lim_mb = vault_service.INLINE_FILE_LIMIT // 1048576
         self.storage_banner = Banner(
-            "Cloud storage isn't set up yet. Your pieces are kept inside the protected package, which works for files up to "
-            "10 MB. Add cloud storage for larger files and extra safety.", "info", "Set up storage",
+            f"Cloud storage isn't set up yet. Your pieces are kept inside the protected package, which works for files up to "
+            f"{lim_mb} MB. Add cloud storage for larger files and extra safety.", "info", "Set up storage",
             lambda: self.navigate.emit("settings"))
         self.root.addWidget(self.storage_banner)
 

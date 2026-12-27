@@ -15,6 +15,7 @@ PATH for them (see pe_imports.py). The MinGW C++ runtime is linked in statically
 """
 from __future__ import annotations
 
+import hashlib
 import os
 import shutil
 import subprocess
@@ -43,6 +44,21 @@ def _find_compiler() -> str:
         if shutil.which(c):
             return c
     sys.exit("No C++ compiler found. Install g++/clang++ (or MSVC/MSYS2 on Windows), or set $CXX.")
+
+
+def write_checksum(path: str) -> str:
+    """Write `<path>.sha256` next to the compiled library for load-time integrity verification (OWASP TCASVS V4)."""
+    h = hashlib.sha256()
+    with open(path, "rb") as f:
+        for chunk in iter(lambda: f.read(65536), b""):
+            h.update(chunk)
+    digest = h.hexdigest()
+    manifest = f"{path}.sha256"
+    tmp = f"{manifest}.tmp.{os.getpid()}"
+    with open(tmp, "w", encoding="utf-8") as f:
+        f.write(f"{digest}  {os.path.basename(path)}\n")
+    os.replace(tmp, manifest)
+    return manifest
 
 
 def build(sanitize: bool = False, out_path: str | None = None) -> str:
@@ -84,6 +100,8 @@ def build(sanitize: bool = False, out_path: str | None = None) -> str:
     subprocess.run(cmd, check=True, cwd=ROOT)
     if sys.platform.startswith("win") and not sanitize:
         copy_windows_dependencies(out, cxx, ossl)
+    if not sanitize:
+        write_checksum(out)
     return out
 
 

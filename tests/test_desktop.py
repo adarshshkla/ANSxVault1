@@ -45,7 +45,7 @@ def test_tray_menu_opens_locks_and_quits(monkeypatch):
     win = MainWindow(AppController())
     assert win._tray is not None
     labels = [a.text() for a in win._tray_menu.actions() if a.isVisible() and not a.isSeparator()]
-    assert labels == ["Locked", "Open A.N.Sx Vault", "Lock now", "Quit"]          # a status line, then the commands
+    assert labels == ["Locked", "Open ENTANGLE", "Lock now", "Quit"]          # a status line, then the commands
     win._tray_menu_opening()
     assert not win._tray_lock.isEnabled()                                          # signed out: nothing to lock
     win.root_stack.setCurrentIndex(1)
@@ -141,7 +141,7 @@ def test_closing_the_window_keeps_it_running_in_the_tray(monkeypatch):
     ev = _CloseButton()
     win.closeEvent(ev)
     assert ev.ignored and win.isHidden() and ctl.operator == "someone"      # still running, still receiving
-    assert win._tray.messages == ["A.N.Sx Vault is still running"]          # told once where it went
+    assert win._tray.messages == ["ENTANGLE is still running"]          # told once where it went
     win.show()
     win.closeEvent(_CloseButton())
     assert len(win._tray.messages) == 1                                      # …only once

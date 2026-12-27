@@ -191,8 +191,12 @@ class ANSXMeshEngine:
         if self._relay_ok:
             try:
                 data = _relay_get(f"/v1/identity/resolve/{quoted}")
+                if data.get("status") == "revoked":
+                    raise ValueError(f"Identity '{username}' has been REVOKED on the relay — refusing to use.")
                 _merge_into_cache(username, data["public_key"], data.get("ip_address", ""))
                 return data["public_key"]
+            except ValueError:
+                raise
             except Exception as e:
                 logger.warning("[Mesh] Relay resolve failed, using cache: %s", e)
 
@@ -284,20 +288,26 @@ class ANSXMeshEngine:
         """
         Verify first-contact keys offered by /v1/identity/resolve against the relay's signed
         Key Transparency log so a malicious relay cannot strip post-quantum keys on first contact.
+        Fails closed on network/malformed errors and never allows 404 downgrade once a relay is pinned.
         """
-        if not self._relay_ok:
-            return True
         try:
             import hashlib
             import paths
             from relay_client import RelayClient, RelayError
             client = RelayClient(relay_config.get_relay_url(), retries=0)
             pin_path = os.path.join(paths.vault_home(), "kt_pins.json")
+            has_existing_pin = False
+            if os.path.exists(pin_path):
+                try:
+                    with open(pin_path, "r") as pf:
+                        has_existing_pin = client.base in (json.load(pf) or {})
+                except Exception:
+                    has_existing_pin = True
             try:
                 ok_kt, _, _ = client.verify_transparency_log(pin_store_path=pin_path)
             except RelayError as exc:
-                if exc.status == 404:
-                    return True   # legacy relay without KT endpoint
+                if exc.status == 404 and not has_existing_pin:
+                    return True   # legacy relay without KT endpoint (only if never pinned)
                 return False
             if not ok_kt:
                 return False
@@ -364,10 +374,9 @@ class ANSXMeshEngine:
             except Exception:
                 offered = None
         if offered is None:
-            try:
-                offered = self.fetch_public_key(username)
-            except ValueError:
-                offered = None
+            # Offline cache fallback only (never re-query relay bypassing revocation/KT/PQ verification)
+            entry = _load_cache().get(username)
+            offered = entry["public_key"] if isinstance(entry, dict) and entry.get("public_key") else None
         if pinned:
             if offered and public_key_fingerprint(offered) != pinned["fingerprint"]:
                 new_fp = public_key_fingerprint(offered)

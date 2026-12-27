@@ -1,5 +1,5 @@
 """
-main.py — A.N.Sx Vault desktop application entry point.
+main.py — ENTANGLE desktop application entry point.
 
     python main.py
 
@@ -34,7 +34,7 @@ def self_test() -> int:
             problems += 1
             print(f"  [FAIL] {name}: {exc}")
 
-    print("A.N.Sx Vault self-test")
+    print("ENTANGLE self-test")
     print(f"  python {sys.version.split()[0]} on {sys.platform}{' (packaged app)' if getattr(sys, 'frozen', False) else ''}")
 
     def engine_roundtrip():
@@ -75,8 +75,10 @@ def self_test() -> int:
 
     def storage():
         import cloud_dispatcher
+        import vault_service
         n = len(cloud_dispatcher.load_targets())
-        return f"{n} cloud storage account(s) configured" if n else "none configured (files up to 10 MB only)"
+        lim_mb = vault_service.INLINE_FILE_LIMIT // 1048576
+        return f"{n} cloud storage account(s) configured" if n else f"none configured (files up to {lim_mb} MB only)"
 
     for name, fn in (("encryption engine", engine_roundtrip), ("cryptography", crypto), ("desktop UI toolkit", qt),
                      ("key protection", keys), ("relay address", relay), ("cloud storage", storage)):
@@ -107,7 +109,7 @@ def _keep_running_on_error(kind, value, tb) -> None:
 def main() -> int:
     if "--self-test" in sys.argv:
         return self_test()
-    QCoreApplication.setApplicationName("A.N.Sx Vault")
+    QCoreApplication.setApplicationName("ENTANGLE")
     QCoreApplication.setOrganizationName("ANSX")
     app = QApplication(sys.argv)
     import paths

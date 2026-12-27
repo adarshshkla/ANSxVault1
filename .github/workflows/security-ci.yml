@@ -138,6 +138,15 @@ jobs:
       - name: pip-audit CVE check on hash-pinned requirements.lock
         run: python3 -m pip_audit -r requirements.lock --disable-pip
 
+      - name: Generate OWASP CycloneDX 1.5 SBOM
+        run: python3 generate_sbom.py --out sbom.cdx.json
+
+      - name: Upload CycloneDX 1.5 SBOM artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: sbom-cyclonedx-1.5
+          path: sbom.cdx.json
+
   codeql:
     name: GitHub CodeQL (Python & C++)
     runs-on: ubuntu-latest

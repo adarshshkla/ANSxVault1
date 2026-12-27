@@ -151,6 +151,7 @@ class VerifyDialog(QDialog):
         self.step.setAlignment(Qt.AlignmentFlag.AlignCenter)
         lay.addWidget(self.step)
         self.group = QLabel()
+        self.group.setTextFormat(Qt.TextFormat.PlainText)
         self.group.setAlignment(Qt.AlignmentFlag.AlignCenter)
         self.group.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
         f = self.group.font()

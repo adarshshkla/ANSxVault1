@@ -125,41 +125,76 @@ def mono_family() -> str:
     return pick_font(MONO_STACK)
 
 
+def _ui_cache_dir() -> str:
+    """Private mode-0700 UI tile cache inside vault_home() (never shared /tmp, preventing symlink squatting)."""
+    import os
+    import stat
+    import paths
+    d = os.path.join(paths.vault_home(), "cache", "ui")
+    os.makedirs(d, mode=0o700, exist_ok=True)
+    if os.name == "posix":
+        st = os.lstat(d)
+        if stat.S_ISLNK(st.st_mode) or st.st_uid != os.getuid():
+            raise PermissionError(f"Unsafe UI cache directory: {d}")
+        os.chmod(d, 0o700)
+    return d
+
+
+def _atomic_save_image(path: str, saver) -> str:
+    import os
+    import secrets
+    if os.path.islink(path):
+        raise PermissionError(f"Refusing symlink at UI cache path: {path}")
+    if os.path.exists(path):
+        return path.replace("\\", "/")
+    tmp = f"{path}.tmp.{secrets.token_hex(6)}"
+    try:
+        fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+        os.close(fd)
+        saver(tmp)
+        if os.name == "posix":
+            os.chmod(tmp, 0o600)
+        os.replace(tmp, path)
+    finally:
+        if os.path.lexists(tmp):
+            try:
+                os.unlink(tmp)
+            except OSError:
+                pass
+    return path.replace("\\", "/")
+
+
 def _check_mark(ink: str = "#FFFFFF") -> str:
     """A check mark image for ticked checkboxes (stylesheets can only draw it from a file), in the given color."""
     import os
-    import tempfile
     name = f"check-{ink.lstrip('#').lower()}.png"
-    path = os.path.join(tempfile.gettempdir(), f"ansx_ui_{os.getuid() if hasattr(os, 'getuid') else 'u'}", name)
-    if not os.path.exists(path):
-        try:
-            from ui import icons
-            os.makedirs(os.path.dirname(path), exist_ok=True)
-            icons.pixmap("check", ink, 14, 3.0).save(path, "PNG")
-        except Exception:
-            return ""
-    return path.replace("\\", "/")
+    try:
+        from ui import icons
+        path = os.path.join(_ui_cache_dir(), name)
+        return _atomic_save_image(path, lambda p: icons.pixmap("check", ink, 14, 3.0).save(p, "PNG"))
+    except Exception:
+        return ""
 
 
 def _dot_grid(ink: str, alpha: int) -> str:
     """A faint dot grid tile (the ledger-paper texture behind the pages), as an image file for the stylesheet."""
     import os
-    import tempfile
     name = f"grid-{ink.lstrip('#').lower()}-{alpha}.png"
-    path = os.path.join(tempfile.gettempdir(), f"ansx_ui_{os.getuid() if hasattr(os, 'getuid') else 'u'}", name)
-    if not os.path.exists(path):
-        try:
-            from PyQt6.QtGui import QImage
-            os.makedirs(os.path.dirname(path), exist_ok=True)
+    try:
+        from PyQt6.QtGui import QImage
+        path = os.path.join(_ui_cache_dir(), name)
+
+        def _save(p: str) -> None:
             img = QImage(24, 24, QImage.Format.Format_ARGB32)
             img.fill(QColor(0, 0, 0, 0))
             dot = QColor(ink)
             dot.setAlpha(alpha)
             img.setPixelColor(0, 0, dot)
-            img.save(path, "PNG")
-        except Exception:
-            return ""
-    return path.replace("\\", "/")
+            img.save(p, "PNG")
+
+        return _atomic_save_image(path, _save)
+    except Exception:
+        return ""
 
 
 def _grad(a: str, b: str) -> str:

@@ -577,6 +577,7 @@ class SegmentPill(QWidget):
 class Pill(QLabel):
     def __init__(self, text: str = "", kind: str = "neutral", parent=None):
         super().__init__(text, parent)
+        self.setTextFormat(Qt.TextFormat.PlainText)
         self.set_kind(kind)
         self.setAlignment(Qt.AlignmentFlag.AlignCenter)
         self.setSizePolicy(QSizePolicy.Policy.Maximum, QSizePolicy.Policy.Fixed)

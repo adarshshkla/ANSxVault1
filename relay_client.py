@@ -346,7 +346,8 @@ class RelayClient:
         Returns (valid, entry_count, head_hash).
         """
         head_doc = self.transparency_head()
-        if head_doc.get("checkpoint_sig") and not self._verify_checkpoint_sig(head_doc):
+        # Fail closed against STH signature stripping: /v1/transparency/head must always carry a valid Ed25519 STH.
+        if not self._verify_checkpoint_sig(head_doc):
             return False, 0, ""
 
         pinned = None
@@ -358,12 +359,12 @@ class RelayClient:
                             all_pins_rd = json.load(f)
                         pinned = all_pins_rd.get(self.base) if isinstance(all_pins_rd, dict) else None
                     except Exception:
-                        pinned = None
+                        return False, 0, ""
 
         if pinned:
-            if pinned.get("relay_pub") and head_doc.get("relay_pub") and pinned["relay_pub"] != head_doc["relay_pub"]:
+            if pinned.get("relay_pub") and head_doc.get("relay_pub") != pinned["relay_pub"]:
                 return False, 0, ""
-            if int(head_doc.get("count", 0)) < int(pinned.get("count", 0)):
+            if int(head_doc.get("count", -1)) < int(pinned.get("count", 0)):
                 return False, 0, ""
 
         prev = "0" * 64
@@ -376,7 +377,11 @@ class RelayClient:
             page = self._json("GET", f"/v1/transparency/log?since={seq}&limit=500", auth=False)
             entries = page.get("entries") or []
             if not entries:
-                ok = (prev == page.get("head_hash", "0" * 64) == head_doc.get("head_hash", "0" * 64)) and matched_pin
+                ok = (
+                    prev == page.get("head_hash", "0" * 64) == head_doc.get("head_hash", "0" * 64)
+                    and seq == int(head_doc.get("count", -1))
+                    and matched_pin
+                )
                 break
             for e in entries:
                 seq += 1
@@ -403,7 +408,11 @@ class RelayClient:
                         return False, seq, prev
                     matched_pin = True
             if len(entries) < 500:
-                ok = (prev == page.get("head_hash", prev) == head_doc.get("head_hash", prev)) and matched_pin
+                ok = (
+                    prev == page.get("head_hash", prev) == head_doc.get("head_hash", prev)
+                    and seq == int(head_doc.get("count", -1))
+                    and matched_pin
+                )
                 break
 
         if ok and pin_store_path:
@@ -507,6 +516,8 @@ class RelayClient:
             raise RelayError(400, "Transfer hash metadata from relay is malformed.")
         part = dest_path + ".part"
         os.makedirs(os.path.dirname(dest_path) or ".", mode=0o700, exist_ok=True)
+        if os.path.islink(part):
+            raise RelayError(400, "Refusing to write download through a symbolic link.")
         have = os.path.getsize(part) if os.path.exists(part) else 0
         if have > size:
             os.remove(part)
@@ -520,7 +531,7 @@ class RelayClient:
                 # If we asked for a Range resume and the relay returned 200 (full file), truncate instead of appending.
                 if have > 0 and r.status_code == 200:
                     have = 0
-                flags = os.O_WRONLY | os.O_CREAT | (os.O_APPEND if have else os.O_TRUNC)
+                flags = os.O_WRONLY | os.O_CREAT | (os.O_APPEND if have else os.O_TRUNC) | getattr(os, "O_NOFOLLOW", 0)
                 fd = os.open(part, flags, 0o600)
                 with os.fdopen(fd, "wb") as out:
                     for block in r.iter_content(1 << 16):

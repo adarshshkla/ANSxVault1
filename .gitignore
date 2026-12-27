@@ -27,12 +27,15 @@ dist/
 *.dmg
 *.log
 libshatter.so
+libshatter.so.sha256
 libshatter.dylib
+libshatter.dylib.sha256
 libshatter_asan.so
 libshatter_asan.dylib
 fuzz_unshatter
 fuzz_unshatter.dSYM/
 shatter.dll
+shatter.dll.sha256
 /*.dll
 *.obj
 *.exp

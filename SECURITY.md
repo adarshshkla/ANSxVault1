@@ -10,14 +10,14 @@ file → zlib → AES-256-GCM → Reed-Solomon RS(12,8) over GF(2^8) → 12 self
 manifest → Hybrid PQ Signature (RSA-PSS + NIST FIPS 204 ML-DSA-65)
         → Bucketed Padding (power-of-2, >=4 KiB)
         → Mode 4 Forward-Secret PQXDH (RSA-4096-OAEP + Ephemeral X25519 + Ephemeral ML-KEM-768 → HKDF → AES-256-GCM)
-        → PNG carrier
+        → Compact binary `.ansx` (`ANSXBIN1`, default; optional legacy PNG carrier readable)
 ```
 
 | Layer | What it gives you |
 |---|---|
 | AES-256-GCM (`shatter_engine.cpp`) | Confidentiality **and** integrity. Wrong key or any tampering → `-11`, no output written. Streaming disk inflate rejects decompression bombs (`-12`) without OOM. Compiled with `-fstack-protector-strong -D_FORTIFY_SOURCE=2` and verified under ASan+UBSan fuzzing (`fuzz_unshatter.cpp`). |
 | Key = HKDF-SHA256(salt, C1 ‖ C2) | C1 = per-vault random 256-bit key (travels in the encrypted ghost map). C2 = optional second factor (unused for transfers, see below). **A key exists; it is derived, never stored on the shards.** |
-| RS(12,8) | Availability: any 8 of 12 shards rebuild the payload; corrupt shards are detected by CRC32 and skipped. |
+| RS(12,8) | Availability & speed: any 8 of 12 shards rebuild the payload; corrupt shards are detected by SHA-256 + CRC32 and skipped. `courier.py` races all 12 cloud shards in parallel (Byzantine Quorum Racing) and cancels remaining slow/tail sockets the instant 8 intact shards pass SHA-256. |
 | Ghost Map Mode 4 & Mode 3 (`ghost_map.py`) | **Mode 4 (Forward-Secret PQXDH):** combines classical RSA-4096-OAEP + ephemeral X25519 + ephemeral NIST FIPS 203 `ML-KEM-768` using signed one-time prekeys that are permanently deleted after AEAD decryption succeeds. **Mode 3 (Hybrid PQ fallback):** static RSA-4096-OAEP + `ML-KEM-768`. Both use power-of-2 bucketed ciphertext padding (min 4 KiB) to hide exact manifest sizes. Falls back to Mode 2 for legacy peers; Mode 0 is disabled by default. |
 | Hybrid Post-Quantum Signatures (`vault_service.py`) | Every package signed with **RSA-PSS-SHA256 + NIST FIPS 204 `ML-DSA-65`** (OpenSSL 3.5+). Downgrade stripping of `ML-DSA-65` is rejected when a pinned contact has a PQ signing key. |
 | Keyed GF polynomial + evaluation points | The codec differs per vault (one of the 16 primitive polynomials of degree 8; keyed shard x-coordinates). **This is not a security boundary** — the ciphertext is what is protected. |
@@ -37,7 +37,9 @@ Shard format v2 is self-describing (52-byte header: magic, version, index, K, N,
 
 Ghost maps may still be delivered out of band (USB, chat, e-mail); the Receive screen has an *Open a ghost map file…* button for that.
 
-**What a hostile relay can do:** observe transfer timing (and sender/receiver unless Sealed Sender is used); drop or delay messages. **What it cannot do:** read contents, forge messages, decrypt past Mode 4 forward-secret transfers even after later key compromise, silently rewrite Key Transparency history past a client's pinned checkpoint, or swap a contact's pinned key.
+**Transport options:** ENTANGLE supports both the self-hosted FastAPI relay (`relay/server.py`) and the wire-compatible **Serverless Edge Inbox** (`edge_inbox/`, Cloudflare Worker + SQLite Durable Object with optional R2 storage) speaking the exact same `/v1/*` protocol. Both carry only opaque post-quantum envelopes and enforce strict OWASP ASVS 5.0 security headers.
+
+**What a hostile relay / edge node can do:** observe transfer timing (and sender/receiver unless Sealed Sender is used); drop or delay messages. **What it cannot do:** read contents, forge messages, decrypt past Mode 4 forward-secret transfers even after later key compromise, silently rewrite Key Transparency history past a client's pinned checkpoint, or swap a contact's pinned key.
 
 Shards themselves are stored on S3-compatible targets you configure (`cloud_dispatcher.py`); anything not uploaded travels inline in the ghost map and the UI says so. There are no simulated uploads. Every shard is SHA-256 checked on retrieval, downloads must be HTTPS with DNS-rebinding IP pinning (blocking loopback, RFC 1918 private, link-local, and cloud metadata IPs), and manifest shard names are validated (no path traversal).
 
@@ -74,23 +76,18 @@ There is **no Secure Enclave integration** yet (Python cannot reach it without a
 
 ## Trust model
 
-- Contacts are **pinned on first use** with a SHA-256 fingerprint. A later different key for the same name (relay, LAN or chain) is **rejected**. Keys learned from the network are marked *unverified*; only a manual `.ansx_id` import counts as verified. Compare fingerprints out of band for anything important.
-- The LAN listener no longer writes to your contacts blindly: it validates input and uses the packet's real source address.
-- **The blockchain layer is optional and off by default.** The relay is the directory and mailbox. `ANSXRegistry.sol` / `SessionBroker.sol` (hardened, tested on a local EVM) remain for anyone who wants a decentralized directory; if used, everything on-chain is public.
+- Contacts are **pinned on first use** with a SHA-256 fingerprint. A later different key for the same name is **rejected** unless proven by a dual-signed key rotation entry in the Key Transparency log. Keys learned from the network are marked *Not verified*; only a manual `.ansx_id` import or fingerprint check counts as verified.
 - Operator/contact names are validated (`[A-Za-z0-9._-]{1,32}`); they used to become file paths unchecked.
-
-If you do enable the contracts, redeploy them (`python3 deploy_contracts.py`, needs Amoy test MATIC); the ABIs changed.
 
 ## Known limitations (not fixed — hardware/infra dependent)
 
 1. **NFC card is a static secret.** The PN532 sketch stores 16 bytes in a MIFARE Classic block. Firmware v2 locks that sector with a per-card key (HMAC of the card UID with the platform secret), which stops ordinary readers and phone apps, but Crypto1 is broken: anyone who gets hold of the card with a Proxmark-class tool can recover the key and copy it. Proper fix: NTAG 424 DNA (AES-128 challenge-response with rolling counter) or a DESFire/JavaCard applet, with the secret never leaving the chip. This needs new cards and firmware.
 2. **No TPM/Secure Enclave verified.** See above. "Two hardware roots" is not something this code achieves today.
 3. **Presigned URLs last ≤7 days.** They are re-issued from stored references when the owner sends or re-opens a vault (needs the same storage credentials). A shared vault whose recipient waits >7 days needs a fresh send.
-4. **Solid or noisy carrier images are detectable by steganalysis.** Confidentiality does not depend on hiding; treat the LSB layer as cosmetic.
-5. **Relay metadata.** Even with E2E encryption the relay sees sender, receiver, time and size. Traffic-analysis resistance (padding, mixnets) is out of scope. Notifications are by polling every ~8 s (no push).
-7. **No key rotation / account recovery yet.** A registered name is bound to its key forever; losing the key means choosing a new name.
-8. **The relay is a single point of availability.** It cannot read or forge, but if it is down nobody can send. Run it with backups and monitoring.
-6. Ghost maps embed inline shards, so payloads with no cloud storage configured are limited by image capacity (the carrier grows automatically; very large files need cloud targets).
+4. **Optional legacy PNG carrier.** Compact binary `.ansx` (`ANSXBIN1`) is the default; legacy/optional LSB PNG carriers are detectable by steganalysis. Confidentiality never depends on hiding.
+5. **Transport metadata & push.** Even with E2E encryption the transport sees receiver, time, and bucket-padded size (Sealed Sender hides sender). The desktop client currently polls every ~8 s; the Edge Inbox Worker also exposes `/v1/ws` for instant WebSocket push.
+6. **Edge Worker `ML-DSA-65` PoP check.** Cloudflare Workers Web Crypto does not yet ship native FIPS 204 `ML-DSA-65` verification; client-side pinning and end-to-end hybrid signature verification remain active, and server-side PoP defaults to fail-closed (`ANSX_ALLOW_UNVERIFIED_PQ_SIG_POP=0`) unless explicitly enabled (`"1"`) for current desktop registration.
+7. **Inline package cap.** Without cloud storage configured, inline packages are capped at 40 MB (`INLINE_FILE_LIMIT`); larger files require S3-compatible storage targets.
 
 ## Storage targets
 

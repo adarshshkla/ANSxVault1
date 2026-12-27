@@ -683,6 +683,7 @@ static int do_unshatter(const std::string& shard_dir, const std::string& out_fil
 ANSX_API int ansx_engine_version() { return ENGINE_VERSION; }
 
 ANSX_API int run_shatter_engine_to(const char* input_path, const char* out_dir, const char* key, const char* second_factor) {
+    if (!input_path || !out_dir) return -1;
     try {
         return do_shatter(input_path, out_dir, key ? key : "", second_factor ? second_factor : "");
     } catch (const std::exception& e) {
@@ -692,6 +693,7 @@ ANSX_API int run_shatter_engine_to(const char* input_path, const char* out_dir, 
 }
 
 ANSX_API int unshatter_engine(const char* shard_dir, const char* out_file, const char* key, const char* second_factor) {
+    if (!shard_dir || !out_file) return -10;
     try {
         return do_unshatter(shard_dir, out_file, key ? key : "", second_factor ? second_factor : "");
     } catch (...) { return -99; }
@@ -923,12 +925,20 @@ ANSX_API void ansx_secure_wipe(void* buf, size_t len) {
 }
 
 ANSX_API int ansx_kv_store(const char* slot, const unsigned char* data, size_t len) {
+    constexpr size_t MAX_KV_SLOTS = 64;
+    constexpr size_t MAX_SLOT_NAME = 256;
     if (!slot || (!data && len > 0) || len > (1U << 20)) return -1;
+    size_t slen = std::strlen(slot);
+    if (slen == 0 || slen > MAX_SLOT_NAME) return -1;
     try {
         std::lock_guard<std::mutex> lk(g_kv_mu);
+        std::string key(slot, slen);
+        if (g_kv_store.find(key) == g_kv_store.end() && g_kv_store.size() >= MAX_KV_SLOTS) {
+            return -2;
+        }
         LockedSecret sec(data, len);
         int is_locked = sec.locked ? 1 : 0;
-        g_kv_store[std::string(slot)] = std::move(sec);
+        g_kv_store[std::move(key)] = std::move(sec);
         return is_locked;
     } catch (...) {
         return -99;

@@ -20,6 +20,7 @@ a = Analysis(
     binaries=_BINARIES,
     # Ship your relay address inside the app: copy default_config.example.json to default_config.json and edit it
     datas=[('ui/art/*.svg', 'ui/art')]                   # the animated illustrations
+          + ([(_LIB + '.sha256', '.')] if os.path.exists(_LIB + '.sha256') else [])
           + ([('default_config.json', '.')] if os.path.exists('default_config.json') else []),
     hiddenimports=['keyring.backends'],
     hookspath=[],

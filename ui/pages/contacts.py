@@ -56,7 +56,7 @@ class ContactsPage(Page):
         bar = QHBoxLayout()
         self.list_title = label("PEOPLE YOU CAN SEND TO", "eyebrow", wrap=False)
         bar.addWidget(self.list_title, 1, Qt.AlignmentFlag.AlignBottom)
-        refresh = self.refresh_btn = Button("Refresh from relay", "secondary", "refresh", "sm")
+        refresh = self.refresh_btn = Button("Sync people", "secondary", "refresh", "sm")
         refresh.clicked.connect(self._refresh_directory)
         imp = Button("Import an ID file", "secondary", "download", "sm")
         imp.clicked.connect(self._import)
@@ -84,7 +84,7 @@ class ContactsPage(Page):
         self.list.customContextMenuRequested.connect(self._person_menu)
         self.list.setToolTip("Double-click to send them a file. Right-click for more.")
         left.body.addWidget(self.list)
-        self.empty = EmptyState("users", "No one yet", "Press “Refresh from relay” to find people, or import an ID file someone sent you.")
+        self.empty = EmptyState("users", "No one yet", "People sync automatically when online, or import an ID file someone sent you.")
         left.body.addWidget(self.empty)
 
         self.detail = Card(padding=20, spacing=10)
@@ -162,9 +162,9 @@ class ContactsPage(Page):
         self.empty.set_art("search" if everyone else "friends")
         if everyone:
             self.empty.set_text("No match", f"Nobody called “{self.search.text().strip()}”. Check the spelling, or press "
-                                            "“Refresh from relay”.")
+                                            "“Sync people”.")
         else:
-            self.empty.set_text("No one yet", "Press “Refresh from relay” to find people, or import an ID file someone "
+            self.empty.set_text("No one yet", "People sync automatically when online, or import an ID file someone "
                                               "sent you.")
         self.list.blockSignals(True)
         self.list.clear()
@@ -202,7 +202,7 @@ class ContactsPage(Page):
         self.d_name.setText(self._selected)
         src = c.get("source", "")
         where = ("Imported from a file you received" if "file-import" in src else
-                 "Found on the relay" if "relay" in src else "")
+                 "Synced automatically · Key Transparency" if "relay" in src else "")
         last = max((o.get("created", 0) for o in self.ctl.outbox or [] if o.get("to") == self._selected), default=0)
         if last:                                          # how you know each other, at a glance
             where = f"{where} · you last sent them a file {time_ago(last)}" if where else \
@@ -241,7 +241,7 @@ class ContactsPage(Page):
 
     def _remove(self) -> None:
         if self._selected and confirm(self, "Remove this person?",
-                                      f"{self._selected} is removed from your list. They come back (unverified) if you refresh from the relay.",
+                                      f"{self._selected} is removed from your list. They come back (unverified) if you sync again.",
                                       ok="Remove", danger=True):
             self.ctl.remove_contact(self._selected)
             self._selected = None

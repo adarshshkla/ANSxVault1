@@ -21,7 +21,7 @@ fi
 git add -A
 
 echo "== 2/5  Safety checks"
-bad="$(git ls-files | grep -i -E 'storage_targets|(^|/)\.env$|relay_data/|\.dmg$|\.pem$|\.ansx_id$|\.ansx_revoke$|\.prekeys\.enc$|\.delivery_token\.enc$|kt_pins\.json$|(^|/)identities/|(^|/)\.ansx_vault/|libshatter(_asan)?\.(so|dylib)$|(^|/)fuzz_unshatter($|\.dSYM/)|shatter\.dll$' || true)"
+bad="$(git ls-files | grep -i -E 'storage_targets|(^|/)\.env$|relay_data/|\.dmg$|\.pem$|\.ansx_id$|\.ansx_revoke$|\.prekeys\.enc$|\.delivery_token\.enc$|kt_pins\.json$|(^|/)identities/|(^|/)\.ansx_vault/|libshatter(_asan)?\.(so|dylib)(\.sha256)?$|(^|/)fuzz_unshatter($|\.dSYM/)|shatter\.dll(\.sha256)?$' || true)"
 if [ -n "$bad" ]; then
   echo "STOP. These files must not be uploaded:"
   echo "$bad"

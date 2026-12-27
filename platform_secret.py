@@ -92,9 +92,16 @@ def _from_tpm2() -> Optional[bytes]:
 def _from_file() -> bytes:
     _ensure_dir(BASE_DIR)
     path = os.path.join(BASE_DIR, "platform.secret")
-    if os.path.exists(path):
-        with open(path, "rb") as f:
+    if os.path.lexists(path):
+        flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
+        fd = os.open(path, flags)
+        with os.fdopen(fd, "rb") as f:
             raw = base64.b64decode(f.read().strip(), validate=True)
+        if os.name == "posix":
+            try:
+                os.chmod(path, 0o600)
+            except OSError:
+                pass
         if len(raw) != 32:
             raise RuntimeError(f"Corrupted platform.secret ({len(raw)} bytes; expected 32).")
         return raw

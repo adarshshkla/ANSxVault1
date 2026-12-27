@@ -1055,8 +1055,7 @@ class SecurityCore:
                 export_data["delivery_token"] = dtok
         os.makedirs(target_dir, exist_ok=True)
         export_path = os.path.join(target_dir, f"{operator_name}.ansx_id")
-        with open(export_path, "w") as f:
-            json.dump(export_data, f, indent=4)
+        _atomic_write_json(export_path, export_data)
         return export_path
 
     @classmethod

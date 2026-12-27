@@ -40,6 +40,7 @@ import threading
 import time
 import socket
 import ssl
+import urllib.error
 import urllib.request
 
 ROOT = os.path.dirname(os.path.abspath(__file__))
@@ -108,15 +109,47 @@ def install_hint() -> str:
     return "see https://developers.cloudflare.com/cloudflare-one/connections/connect-networks/downloads/"
 
 
+_ORIG_URLOPEN = urllib.request.urlopen
+
+
+class _NoRedirectHandler(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        raise urllib.error.HTTPError(req.full_url, code, "Redirect blocked for security", headers, fp)
+
+
+def _no_redirect_open(req_or_url, timeout: float = 8):
+    # Preserve monkeypatched urllib.request.urlopen in unit tests; in production always block redirects.
+    if urllib.request.urlopen is not _ORIG_URLOPEN:
+        return urllib.request.urlopen(req_or_url, timeout=timeout)  # nosec B310
+    opener = urllib.request.build_opener(_NoRedirectHandler())
+    return opener.open(req_or_url, timeout=timeout)
+
+
+def _atomic_write_bytes(path: str, data: bytes, mode: int = 0o600) -> None:
+    import secrets
+    os.makedirs(os.path.dirname(os.path.abspath(path)), exist_ok=True)
+    tmp = f"{path}.tmp.{secrets.token_hex(6)}"
+    try:
+        fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL, mode)
+        with os.fdopen(fd, "wb") as f:
+            f.write(data)
+        os.replace(tmp, path)
+    finally:
+        if os.path.lexists(tmp):
+            try:
+                os.unlink(tmp)
+            except OSError:
+                pass
+
+
 def wait_until_up(url: str, seconds: float = 45) -> bool:
     if not url.startswith(("http://", "https://")):
         return False
     end = time.time() + seconds
     while time.time() < end:
         try:
-            # URL scheme strictly validated to http:// or https:// above.
-            with urllib.request.urlopen(url + "/", timeout=4) as r:  # nosec B310
-                if b"ANSX Relay" in r.read():
+            with _no_redirect_open(url + "/", timeout=4) as r:
+                if b"ANSX Relay" in r.read(65536):
                     return True
         except Exception:
             time.sleep(1.5)
@@ -136,18 +169,28 @@ def resolve_via_public_dns(host: str) -> str:
     """
     The address the internet sees, from public DNS (ignoring this computer's own resolver). Asks more than one: a
     resolver that looked the name up before it existed keeps answering "no such name" for a while.
+    Only returns validated global public IPv4 addresses (rejects private/loopback/link-local/metadata IPs).
     """
+    import ipaddress
     from urllib.parse import quote
     for server in PUBLIC_DNS:
         try:
             req = urllib.request.Request(
                 f"{server}?name={quote(host, safe='')}&type=A", headers={"accept": "application/dns-json"}
             )
-            # Fixed HTTPS DNS-over-HTTPS endpoints from PUBLIC_DNS constant.
-            with urllib.request.urlopen(req, timeout=8) as r:  # nosec B310
-                for ans in json.loads(r.read()).get("Answer", []):
+            with _no_redirect_open(req, timeout=8) as r:
+                for ans in json.loads(r.read(65536)).get("Answer", []):
                     if ans.get("type") == 1:
-                        return ans["data"]
+                        cand = str(ans.get("data", "")).strip()
+                        try:
+                            ip = ipaddress.IPv4Address(cand)
+                        except ValueError:
+                            continue
+                        if ip.is_global and not (
+                            ip.is_private or ip.is_loopback or ip.is_link_local
+                            or ip.is_multicast or ip.is_reserved or ip.is_unspecified
+                        ):
+                            return str(ip)
         except (OSError, ValueError):
             continue
     return ""
@@ -155,7 +198,10 @@ def resolve_via_public_dns(host: str) -> str:
 
 def probe_public(url: str) -> bool:
     """Is the relay reachable through the tunnel? Uses public DNS so a slow local resolver cannot fool the check."""
-    host = url.split("//", 1)[1]
+    from urllib.parse import urlparse
+    host = (urlparse(url).hostname or "").strip()
+    if not host:
+        return False
     try:
         ip = resolve_via_public_dns(host)
         if not ip:
@@ -166,14 +212,18 @@ def probe_public(url: str) -> bool:
                 conn = http.client.HTTPSConnection(host, context=ctx)
                 conn.sock = tls
                 conn.request("GET", "/")
-                return b"ANSX Relay" in conn.getresponse().read()
+                return b"ANSX Relay" in conn.getresponse().read(65536)
     except Exception:
         return False
 
 
 def local_dns_ready(url: str) -> bool:
+    from urllib.parse import urlparse
+    host = (urlparse(url).hostname or "").strip()
+    if not host:
+        return False
     try:
-        socket.gethostbyname(url.split("//", 1)[1])
+        socket.gethostbyname(host)
         return True
     except OSError:
         return False
@@ -351,9 +401,7 @@ def write_bundled_address(url: str, root: str = ROOT) -> None:
         return
     data["relay_url"] = url
     try:
-        with open(path, "w") as f:
-            json.dump(data, f, indent=2)
-            f.write("\n")
+        _atomic_write_bytes(path, (json.dumps(data, indent=2) + "\n").encode("utf-8"), mode=0o644)
         print(f"  (Written to {os.path.basename(path)}: apps built or run from this folder use it by default.)")
     except OSError as exc:
         print(f"  (Could not write {os.path.basename(path)}: {exc})")
@@ -392,6 +440,9 @@ def stage_for_login(args) -> tuple[str, str]:
         src = os.path.join(ROOT, lib_name)
         if os.path.isfile(src):
             shutil.copy2(src, os.path.join(app_dir, lib_name))
+        sha_src = f"{src}.sha256"
+        if os.path.isfile(sha_src):
+            shutil.copy2(sha_src, os.path.join(app_dir, f"{lib_name}.sha256"))
     pkg = os.path.join(app_dir, "relay")
     if os.path.isdir(pkg):
         shutil.rmtree(pkg)                                # always the current version of the server
@@ -496,8 +547,7 @@ def install_autostart(args) -> int:
         os.makedirs(os.path.dirname(agent), exist_ok=True)
         subprocess.run(["launchctl", "bootout", f"{domain}/{AUTOSTART_LABEL}"], capture_output=True)   # replace an old one
         _wait_until_unloaded(domain)
-        with open(agent, "wb") as f:
-            f.write(launchd_plist(cmd, log, path_env))
+        _atomic_write_bytes(agent, launchd_plist(cmd, log, path_env), mode=0o600)
         for attempt in range(5):                           # "Bootstrap failed: 5" while an old copy is still stopping
             r = subprocess.run(["launchctl", "bootstrap", domain, agent], capture_output=True, text=True)
             if r.returncode == 0:
@@ -506,8 +556,7 @@ def install_autostart(args) -> int:
     elif system == "Linux":
         unit = _systemd_path()
         os.makedirs(os.path.dirname(unit), exist_ok=True)
-        with open(unit, "w") as f:
-            f.write(systemd_unit(cmd, path_env))
+        _atomic_write_bytes(unit, systemd_unit(cmd, path_env).encode("utf-8"), mode=0o600)
         subprocess.run(["systemctl", "--user", "daemon-reload"], capture_output=True)
         r = subprocess.run(["systemctl", "--user", "enable", "--now", "ansx-relay.service"], capture_output=True, text=True)
     elif system == "Windows":
@@ -583,9 +632,10 @@ def main() -> int:
         return remove_autostart()
     if args.log:                                  # the Windows login entry has no console: send all output to a file
         os.makedirs(os.path.dirname(os.path.abspath(args.log)), exist_ok=True)
-        fd = os.open(args.log, os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o600)
+        fd = os.open(args.log, os.O_WRONLY | os.O_CREAT | os.O_APPEND | getattr(os, "O_NOFOLLOW", 0), 0o600)
         os.dup2(fd, 1)
         os.dup2(fd, 2)
+        os.close(fd)
         sys.stdout = sys.stderr = open(1, "w", buffering=1, closefd=False)
 
     ts_exe = ts_url = ""

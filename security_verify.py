@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """
-security_verify.py — Reproducible Cryptographic & Security Verification Suite for A.N.Sx Vault.
+security_verify.py — Reproducible Cryptographic & Security Verification Suite for ENTANGLE.
 
 Run by any independent reviewer (professor, TA, auditor) to verify every live security control
 directly against this codebase without touching the user's real ~/.ansx_vault or OS keychain:
@@ -51,6 +51,7 @@ CORE_FILES = [
     "relay_client.py",
     "web3_bridge.py",
     "run_relay.py",
+    "generate_sbom.py",
     "requirements.lock",
 ]
 
@@ -92,6 +93,11 @@ def check_native_engine() -> tuple[bool, str]:
     if not engine.available():
         return False, "Native engine library not built (run `python3 build_engine.py`)."
 
+    # Verify OWASP TCASVS V4 load-time SHA-256 integrity manifest exists & matches
+    if not os.path.isfile(f"{engine._LIB_PATH}.sha256"):
+        return False, f"Native engine SHA-256 manifest missing ({os.path.basename(engine._LIB_PATH)}.sha256)."
+    engine._verify_library_integrity(engine._LIB_PATH)
+
     work = tempfile.mkdtemp(dir=_SANDBOX, prefix="eng_")
     src = os.path.join(work, "sample.bin")
     shards = os.path.join(work, "shards")
@@ -126,7 +132,7 @@ def check_native_engine() -> tuple[bool, str]:
         if exc.code != -10:
             return False, f"Expected error -10 with 7 valid shards, got {exc.code}."
 
-    return True, "AES-256-GCM + RS(12,8) roundtrip (4 shards dropped), wrong-key (-11) & tamper (-10) rejection verified."
+    return True, "AES-256-GCM + RS(12,8) roundtrip (4 shards dropped), SHA-256 load integrity, wrong-key (-11) & tamper (-10) rejection verified."
 
 
 def check_post_quantum_and_forward_secrecy() -> tuple[bool, str]:
@@ -357,12 +363,18 @@ def check_relay_security_and_transparency() -> tuple[bool, str]:
         ca.register(pub_a, pq_public_key=pq_pub, pq_sig_public_key=pq_sig, pq_sig_private_key=pq_sig_priv)
         cb.register(pub_b)
 
-        # Replay protection
+        # Replay protection + OWASP ASVS 5.0 HTTP security response headers
         hdrs = ca._sign_headers("POST", "/v1/identity/heartbeat", b"{}")
         hdrs["Content-Type"] = "application/json"
-        if (requests.post(url + "/v1/identity/heartbeat", data=b"{}", headers=hdrs, timeout=5).status_code != 200 or
-                requests.post(url + "/v1/identity/heartbeat", data=b"{}", headers=hdrs, timeout=5).status_code != 401):
+        r1 = requests.post(url + "/v1/identity/heartbeat", data=b"{}", headers=hdrs, timeout=5)
+        r2 = requests.post(url + "/v1/identity/heartbeat", data=b"{}", headers=hdrs, timeout=5)
+        if r1.status_code != 200 or r2.status_code != 401:
             return False, "Relay nonce replay check failed."
+        if (r1.headers.get("x-content-type-options") != "nosniff"
+                or r1.headers.get("x-frame-options") != "DENY"
+                or r1.headers.get("cache-control") != "no-store"
+                or "default-src 'none'" not in (r1.headers.get("content-security-policy") or "")):
+            return False, "Relay HTTP security headers missing or misconfigured."
 
         # Sealed Sender transfer (hides sender from relay)
         tok = cb.create_delivery_token()
@@ -409,7 +421,7 @@ def check_relay_security_and_transparency() -> tuple[bool, str]:
         if ok_after:
             return False, "Pinned Key Transparency client failed to detect SQLite history tampering!"
 
-        return True, "Relay Ed25519 Signed KT Checkpoints (anti-rollback), Key Rotation, Offline Revocation & Sealed Sender verified."
+        return True, "Relay Ed25519 Signed KT Checkpoints (anti-rollback), Security Headers, Key Rotation, Offline Revocation & Sealed Sender verified."
     finally:
         srv.should_exit = True
 
@@ -425,6 +437,7 @@ def check_asan_ubsan_fuzzer() -> tuple[bool, str]:
             os.remove(fuzz_bin)
         except OSError:
             pass
+    shutil.rmtree(f"{fuzz_bin}.dSYM", ignore_errors=True)
     if proc.returncode != 0 or "FUZZ PASS:" not in proc.stdout:
         return False, f"ASan+UBSan fuzzer failed (exit={proc.returncode}): {(proc.stderr or proc.stdout).strip()[:200]}"
     line = next((ln.strip() for ln in proc.stdout.splitlines() if "FUZZ PASS:" in ln), "FUZZ PASS")
@@ -485,7 +498,7 @@ CHECKS = [
 
 def main() -> int:
     logging.disable(logging.CRITICAL)
-    parser = argparse.ArgumentParser(description="Reproducible Security Verification Suite for A.N.Sx Vault")
+    parser = argparse.ArgumentParser(description="Reproducible Security Verification Suite for ENTANGLE")
     parser.add_argument("--json", metavar="PATH", help="Write full machine-readable verification report to PATH")
     parser.add_argument("--skip-network-audit", action="store_true", help="Skip online pip-audit CVE database query")
     args = parser.parse_args()
@@ -493,7 +506,7 @@ def main() -> int:
     results = []
     all_ok = True
     print("=" * 78)
-    print("A.N.Sx Vault — Reproducible Cryptographic & Security Verification Suite")
+    print("ENTANGLE — Reproducible Cryptographic & Security Verification Suite")
     print("=" * 78)
     print(f"Timestamp (UTC): {datetime.datetime.now(datetime.timezone.utc).strftime('%Y-%m-%d %H:%M:%SZ')}")
     print(f"Platform:        {platform.platform()} | Python {platform.python_version()}")
@@ -525,7 +538,7 @@ def main() -> int:
 
     if args.json:
         report = {
-            "project": "A.N.Sx Vault",
+            "project": "ENTANGLE",
             "timestamp_utc": datetime.datetime.now(datetime.timezone.utc).isoformat(),
             "platform": platform.platform(),
             "python": platform.python_version(),

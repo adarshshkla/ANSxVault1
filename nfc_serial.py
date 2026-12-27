@@ -93,6 +93,51 @@ class HardwareNFCBridge:
     last_uid: str | None = None                   # card seen by the last successful read (protocol 2)
     last_key: str | None = None                   # "C" = the card's own key, "D" = still the factory key
 
+    def _try_open(self, baud: int) -> bool:
+        ser = serial.Serial(self.port, baud, timeout=0.5)
+        # Opening the port resets most Arduinos; the sketch prints ANSX_READER 2 + READY.
+        # Boards that do NOT auto-reset on open (e.g. ESP32 or CH340/CP2102 without DTR reset)
+        # stay silent until probed — actively send VERSION after ~2.0s if no ERROR was seen.
+        deadline = time.time() + 4.0
+        probed = False
+        saw_error = False
+        ready = False
+        retries_seen = 0
+        t0 = time.time()
+        while time.time() < deadline:
+            line = ser.readline().decode(errors="ignore").strip()
+            if line.startswith("ANSX_READER "):
+                parts = line.split()
+                self.proto = int(parts[1]) if len(parts) > 1 and parts[1].isdigit() else 1
+                if probed:
+                    ready = True
+                    break
+            if line == "READY":
+                ready = True
+                break
+            if line.startswith("ERROR"):
+                logger.warning(f"Reader reported: {line}")
+                saw_error = True
+                break
+            if line.startswith("RETRY"):
+                retries_seen += 1
+                if retries_seen <= 6:
+                    deadline = max(deadline, time.time() + 2.5)
+                continue
+            if not probed and not saw_error and (time.time() - t0) >= 2.0:
+                probed = True
+                try:
+                    ser.write(b"VERSION\n")
+                except (serial.SerialException, OSError):
+                    break
+        if not ready:
+            ser.close()
+            return False
+        ser.timeout = 2
+        self.ser = ser
+        self.baud_rate = baud
+        return True
+
     def __init__(self, baud_rate=115200):
         self.baud_rate = baud_rate
         self.port = find_reader_port()
@@ -101,29 +146,17 @@ class HardwareNFCBridge:
         if not self.port:
             return
         try:
-            ser = serial.Serial(self.port, self.baud_rate, timeout=1)
-            # Opening the port resets the Arduino; the sketch prints READY when the PN532 answered.
-            deadline = time.time() + 4
-            ready = False
-            while time.time() < deadline:
-                line = ser.readline().decode(errors="ignore").strip()
-                if line.startswith("ANSX_READER "):
-                    self.proto = int(line.split()[1]) if line.split()[1].isdigit() else 1
-                if line == "READY":
-                    ready = True
-                    break
-                if line.startswith("ERROR"):
-                    logger.warning(f"Reader reported: {line}")
-                    break
+            ready = self._try_open(self.baud_rate)
+            if not ready and self.baud_rate != 9600 and os.environ.get("ANSX_ALLOW_LEGACY_V1") == "1":
+                logger.info(f"{self.port} did not answer at {self.baud_rate} baud; probing legacy 9600 baud (ANSX_ALLOW_LEGACY_V1=1).")
+                time.sleep(0.25)
+                ready = self._try_open(9600)
             if not ready:
-                ser.close()
                 logger.info(f"{self.port} did not identify as the ANSX reader; ignoring it.")
                 return
-            ser.timeout = 2
-            self.ser = ser
-            if self.proto < PROTOCOL:
+            if self.proto < PROTOCOL and self.baud_rate != 9600:
                 self.proto = self._ask_version()
-            logger.info(f"Reader ready on {self.port} (firmware protocol {self.proto})")
+            logger.info(f"Reader ready on {self.port} @ {self.baud_rate} baud (firmware protocol {self.proto})")
             if self.proto < PROTOCOL:
                 logger.warning("The reader runs old firmware: cards keep the factory key and a card swap between read and "
                                "write is not detected. Upload arduino_nfc/arduino_nfc.ino to the Arduino to fix this.")

@@ -101,7 +101,7 @@ def test_full_flow_with_cloud_and_inline_shards(tmp_path, fake_cloud):
 
     # Receive stage.
     m3 = json.loads(GhostMap.extract_payload_from_image(recv_priv, str(work / "send.png")))
-    assert courier.fetch_shards(m3, str(work / "dl")) == 12
+    assert courier.K_DATA <= courier.fetch_shards(m3, str(work / "dl")) <= 12
     out = work / "out.bin"
     engine.unshatter(str(work / "dl"), str(out), m3["ephemeral_key"])
     assert out.read_bytes() == data

@@ -16,8 +16,6 @@ import os
 import secrets
 import sys
 
-import requests
-
 import cloud_dispatcher
 
 HINTS = {
@@ -59,22 +57,82 @@ def run_checks(target: dict) -> tuple[bool, list[tuple[str, str]]]:
 
     ok = True
     try:
+        import ipaddress
+        import socket
+        from urllib.parse import urlparse, urlunparse
         import courier
+
+        _MAX_CHECK_BYTES = 1024 * 1024
+
+        def _read_bounded(resp, limit: int = _MAX_CHECK_BYTES) -> bytes:
+            buf = bytearray()
+            for chunk in resp.iter_content(65536):
+                if not chunk:
+                    continue
+                buf.extend(chunk)
+                if len(buf) > limit:
+                    raise RuntimeError("Storage check response exceeded safety size limit.")
+            return bytes(buf)
+
+        def _fetch_checked(target_url: str, allow_loopback: bool):
+            parsed = urlparse(target_url)
+            host = (parsed.hostname or "").strip().lower()
+            is_loopback = host in ("127.0.0.1", "localhost", "::1")
+            if is_loopback and allow_loopback:
+                port = parsed.port or (443 if parsed.scheme == "https" else 80)
+                infos = socket.getaddrinfo(host, port, type=socket.SOCK_STREAM)
+                if not infos:
+                    raise RuntimeError("Could not resolve local storage host.")
+                pinned_ip = None
+                for info in infos:
+                    ip = ipaddress.ip_address(info[4][0].split("%", 1)[0])
+                    if isinstance(ip, ipaddress.IPv6Address) and ip.ipv4_mapped is not None:
+                        ip = ip.ipv4_mapped
+                    if not ip.is_loopback:
+                        raise RuntimeError("Loopback hostname resolved to a non-loopback IP (SSRF guard).")
+                    pinned_ip = pinned_ip or str(ip)
+                sess, resp = courier._pinned_get(target_url, parsed, pinned_ip)
+                return sess, resp, True
+            resolved = courier._resolve_safe_shard_url(target_url)
+            if not resolved:
+                raise RuntimeError("Presigned URL points to a disallowed, non-HTTPS, or private/metadata host (SSRF guard).")
+            p_res, pinned_ip = resolved
+            sess, resp = courier._pinned_get(target_url, p_res, pinned_ip)
+            return sess, resp, False
+
         url = client.generate_presigned_url("get_object", Params={"Bucket": bucket, "Key": key}, ExpiresIn=300)
-        local = url.startswith(("http://127.0.0.1", "http://localhost"))
-        if not local and not courier._is_safe_shard_url(url):
-            raise RuntimeError("Presigned URL points to a disallowed or private/metadata host (SSRF guard).")
-        r = requests.get(url, timeout=20, allow_redirects=False)
-        if r.status_code == 200 and hashlib.sha256(r.content).digest() == hashlib.sha256(body).digest():
+        parsed_url = urlparse(url)
+        host = (parsed_url.hostname or "").strip().lower()
+        local = host in ("127.0.0.1", "localhost", "::1")
+        if parsed_url.scheme != "https" and not local:
+            ok = False
+            out.append(("fail", "Links are plain http://. Receivers require https:// for real storage."))
+            raise RuntimeError("Presigned URL uses plain http:// on a non-local host (SSRF guard).")
+
+        sess, resp, _ = _fetch_checked(url, allow_loopback=local)
+        try:
+            with resp as r:
+                if 300 <= r.status_code < 400:
+                    raise RuntimeError("Storage server returned an unexpected HTTP redirect (blocked by SSRF guard).")
+                got = _read_bounded(r)
+                status = r.status_code
+        finally:
+            sess.close()
+
+        if status == 200 and hashlib.sha256(got).digest() == hashlib.sha256(body).digest():
             out.append(("ok", "Download links work (this is what receivers use)"))
         else:
             ok = False
-            out.append(("fail", f"Download link returned HTTP {r.status_code}. The key probably lacks read permission."))
-        if url.startswith("http://") and not local:
-            ok = False
-            out.append(("fail", "Links are plain http://. Receivers require https:// for real storage."))
-        plain = requests.get(url.split("?")[0], timeout=20, allow_redirects=False)
-        if plain.status_code == 200:
+            out.append(("fail", f"Download link returned HTTP {status}. The key probably lacks read permission."))
+
+        plain_url = urlunparse((parsed_url.scheme, parsed_url.netloc, parsed_url.path, parsed_url.params, "", ""))
+        sess2, resp2, _ = _fetch_checked(plain_url, allow_loopback=local)
+        try:
+            with resp2 as plain:
+                plain_status = plain.status_code
+        finally:
+            sess2.close()
+        if plain_status == 200:
             ok = False
             out.append(("fail", "SECURITY: the file is readable without a signature. Make the bucket private."))
         else:

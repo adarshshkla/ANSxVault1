@@ -1,80 +1,81 @@
 {
-  "project": "A.N.Sx Vault",
-  "timestamp_utc": "2026-11-22T06:01:35.783859+00:00",
+  "project": "ENTANGLE",
+  "timestamp_utc": "2026-12-27T11:56:03.128632+00:00",
   "platform": "macOS-26.5.1-arm64-arm-64bit",
   "python": "3.11.6",
-  "overall_passed": true,
+  "overall_passed": false,
   "checks": [
     {
       "check": "Native Engine (AES-256-GCM + RS(12,8))",
       "passed": true,
       "seconds": 0.01,
-      "detail": "AES-256-GCM + RS(12,8) roundtrip (4 shards dropped), wrong-key (-11) & tamper (-10) rejection verified."
+      "detail": "AES-256-GCM + RS(12,8) roundtrip (4 shards dropped), SHA-256 load integrity, wrong-key (-11) & tamper (-10) rejection verified."
     },
     {
       "check": "Post-Quantum Hybrid & Forward Secrecy (ML-KEM-768 + PQXDH Mode 4)",
       "passed": true,
-      "seconds": 0.98,
+      "seconds": 0.91,
       "detail": "NIST FIPS 203 ML-KEM-768 Mode 3 + Mode 4 PQXDH (compact .ansx binary, OTPK burn & bucket padding) verified."
     },
     {
       "check": "Post-Quantum Hybrid Signatures (NIST FIPS 204 ML-DSA-65 + RSA-PSS)",
       "passed": true,
-      "seconds": 0.63,
+      "seconds": 1.09,
       "detail": "NIST FIPS 204 ML-DSA-65 + RSA-PSS-SHA256 hybrid signatures, tamper rejection & downgrade defense verified."
     },
     {
       "check": "Identity At Rest (Argon2id + AES-GCM + mlock Key Custody)",
       "passed": true,
-      "seconds": 0.42,
+      "seconds": 0.47,
       "detail": "Argon2id (64 MiB, t=3, p=4) + AES-256-GCM wrapping, 0600 perms, and mlock()/OPENSSL_cleanse key custody verified."
     },
     {
       "check": "Network, Path & Signature Defenses",
       "passed": true,
-      "seconds": 0.03,
+      "seconds": 0.04,
       "detail": "SSRF IP-pinning guard, path-traversal/Bidi sanitizer, and mandatory sender signatures verified."
     },
     {
       "check": "Relay Signed KT Checkpoints, Rotation, Revocation & Sealed Sender",
       "passed": true,
-      "seconds": 2.12,
-      "detail": "Relay Ed25519 Signed KT Checkpoints (anti-rollback), Key Rotation, Offline Revocation & Sealed Sender verified."
+      "seconds": 0.99,
+      "detail": "Relay Ed25519 Signed KT Checkpoints (anti-rollback), Security Headers, Key Rotation, Offline Revocation & Sealed Sender verified."
     },
     {
       "check": "C++ Memory Safety Fuzzing (ASan + UBSan)",
       "passed": true,
-      "seconds": 20.66,
+      "seconds": 21.42,
       "detail": "ASan + UBSan C++ memory-safety fuzzer passed: FUZZ PASS: 1000 adversarial iterations (1000 rejected cleanly), 0 ASan/UBSan errors."
     },
     {
       "check": "Static Analysis (Bandit SAST -ll)",
       "passed": true,
-      "seconds": 1.15,
-      "detail": "Bandit SAST passed across 15,512 lines of Python: 0 High, 0 Medium issues."
+      "seconds": 1.22,
+      "detail": "Bandit SAST passed across 16,232 lines of Python: 0 High, 0 Medium issues."
     },
     {
       "check": "Dependency CVE Audit (pip-audit)",
-      "passed": true,
-      "seconds": 0.46,
-      "detail": "pip-audit passed across 41 pinned packages in requirements.lock: 0 known CVEs."
+      "passed": false,
+      "seconds": 3.1,
+      "detail": "pip-audit found 1 CVE(s): pillow==13.0.0 (CVE-2026-137940)"
     }
   ],
   "sha256_manifest": {
-    "shatter_engine.cpp": "4f1a98f8d3e52c917a9e81c424a17218b9eb5ccba12dd0e196ce0ef4555b9710",
-    "fuzz_unshatter.cpp": "6467b94f7e20db5dd60cb8ff675c40fa5553fe97dc13d673f35209320af8c3c2",
-    "build_engine.py": "615fd120d2f4415a9ff47c6d4ac5d65581cb6defec6733df9c4bb34b8f9aa4a8",
-    "engine.py": "ee7a668e1723aa4a84f310649bd124493312a8ef6eb9b85252c2f86da25e68b6",
-    "security_core.py": "1412c6b01828ccdd97cfd6e98b7ee0b1519c9757edec6c1d697cc14194302e68",
+    "shatter_engine.cpp": "0ab85dc22fd6b37d769bad6f3529b2d9061d85c58f59ebf1e68bb034936039ad",
+    "fuzz_unshatter.cpp": "5333b3adf011211e33c69b7851b4db8a27d095d00e90a79e34a14104a2e00159",
+    "build_engine.py": "1a2796fc5628c4c2d99611951261a1b8fece17fd8ab03b1da9ca573448533a72",
+    "engine.py": "df873112cc4c247be443b10db4fdfbbaa326abec38418fdf0118c88929f6bed0",
+    "security_core.py": "c2c100f45ccf29ad794e2d5655506f2774a7cba910e45a4c49da6b4f3b0ed5b7",
     "ghost_map.py": "05b314b338cb26b51d0b4d68055cac1b8371cf2391cb65cc7c5b284b5cc69898",
     "vault_service.py": "0e8a82753dcfb4612f488ea40ea7be4ee9df21683b8180411d4b22a8fb559dde",
-    "courier.py": "53e59afe2d9a3857f604bbebb38052068642bcf222e2ac61ced6c5263d9c1edc",
-    "cloud_dispatcher.py": "3172ec21fb4f6622ceca4c680e1206003972a636e77d22c4419e1e6265d2e5f6",
-    "platform_secret.py": "f7778ebd95e00920e137e5af9d51b9c4dbc29ec380a71890ccaf8334af4c89b2",
-    "relay/server.py": "bad61cc6b51044e427a78e32e6eeb5823d3992563a0feba8ed7ab1da19ad0faf",
-    "relay_client.py": "8ab5ab4a6b7b523bcad8e46a1dfcdf121fb14ca8be8c4e9963c5fdbe048f70c3",
-    "web3_bridge.py": "5df2407d6127c03d4491e2596b02d07ca0d771593fbda47ab839ae32a46f3ed0",
-    "run_relay.py": "917eebee1cee854acbefacc073bfbee284b14dd91bba9c0920cf8bae40bb2958",
+    "courier.py": "6cda4fee371a59e7107da21cd3bb21c32218e720b38d63883e8e4f329ea78c63",
+    "cloud_dispatcher.py": "0168915477b7cae4e57c7f273f12e27f888734ccdcda874df795122afbb3de86",
+    "platform_secret.py": "e73982ac785b35e090dde5fa94cc13e8590080da4a27c41fe08b556e15792b77",
+    "relay/server.py": "224dc2b8632f7ee4e0a54549de5bfa0b9d6192a140de046c7fa54494d0f1106c",
+    "relay_client.py": "553e024d17cee19a54d16fc095aeea4902fa82bcdb551c2d3409ebccfa74b517",
+    "web3_bridge.py": "fcf20e741d10d6a4c7c3c41814d8795242b4278aac1a5f3b13546a92a969b2f7",
+    "run_relay.py": "c0cd4b70c040f9835f30503ec38f80aa82460d6d15ca2f0f115ed5d7bd743ed8",
+    "generate_sbom.py": "1fdc4ded5c7b001e7ee500265d696b805a4de6fdf42b1e09d26526f7f912b949",
     "requirements.lock": "b3516beaa1624be1dcbd1f9562bd57b6f502a1fc7b9c5d98ce5ef8c79534ac22"
   }
 }

@@ -7,8 +7,11 @@ EngineError instead of a silently "successful" no-op.
 from __future__ import annotations
 
 import ctypes
+import hashlib
+import hmac
 import logging
 import os
+import re
 import sys
 
 logger = logging.getLogger(__name__)
@@ -79,8 +82,61 @@ def _windows_dll_help(path: str) -> str:
     return ""
 
 
+_SHA256_RE = re.compile(r"^[0-9a-fA-F]{64}$")
+
+
+def _verify_library_integrity(path: str) -> None:
+    """
+    Verify the native shared library's SHA-256 digest against `<path>.sha256` before `ctypes.CDLL()`
+    loads it (OWASP TCASVS V4 — native binary load-time integrity check).
+
+    Enforced whenever `<path>.sha256` is present, and REQUIRED (fails closed if missing) when
+    running in a frozen PyInstaller bundle or with `ANSX_REQUIRE_ENGINE_HASH=1`.
+    """
+    manifest = f"{path}.sha256"
+    required = bool(getattr(sys, "frozen", False)) or os.environ.get("ANSX_REQUIRE_ENGINE_HASH") == "1"
+    if not os.path.lexists(manifest):
+        if required:
+            raise EngineError(
+                -99,
+                f"Native engine integrity manifest missing ({os.path.basename(manifest)}). "
+                "Rebuild with: python build_engine.py",
+            )
+        return
+    if os.path.islink(manifest) or os.path.islink(path):
+        raise EngineError(-99, "Refusing to load native engine or checksum manifest through a symbolic link.")
+    try:
+        with open(manifest, "r", encoding="utf-8") as mf:
+            line = mf.read(512).strip().splitlines()[0].strip()
+    except (OSError, IndexError, UnicodeDecodeError) as exc:
+        raise EngineError(-99, f"Unreadable native engine integrity manifest ({exc}).") from exc
+    parts = line.split()
+    expected = parts[0].lower() if parts else ""
+    if not _SHA256_RE.match(expected):
+        raise EngineError(-99, "Malformed SHA-256 digest in native engine integrity manifest.")
+    if len(parts) >= 2 and parts[1].lstrip("*") != os.path.basename(path):
+        raise EngineError(-99, "Filename mismatch in native engine integrity manifest.")
+    h = hashlib.sha256()
+    try:
+        with open(path, "rb") as lf:
+            for chunk in iter(lambda: lf.read(65536), b""):
+                h.update(chunk)
+    except OSError as exc:
+        raise EngineError(-99, f"Native shatter engine unavailable ({exc}). Run: python build_engine.py") from exc
+    if not hmac.compare_digest(h.hexdigest(), expected):
+        raise EngineError(
+            -99,
+            f"Native engine integrity check failed (SHA-256 mismatch for {os.path.basename(path)}). "
+            "Rebuild with: python build_engine.py",
+        )
+
+
 def load_library(path: str = _LIB_PATH):
     """ctypes handle for the engine at `path`, or EngineError with a message that says how to fix it."""
+    if os.path.lexists(path):
+        _verify_library_integrity(path)
+    elif bool(getattr(sys, "frozen", False)) or os.environ.get("ANSX_REQUIRE_ENGINE_HASH") == "1":
+        _verify_library_integrity(path)
     help_text = _windows_dll_help(path) if sys.platform.startswith("win") and os.path.exists(path) else ""
     try:
         return ctypes.CDLL(path)

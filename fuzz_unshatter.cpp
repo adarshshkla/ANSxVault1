@@ -204,6 +204,14 @@ int main(int argc, char** argv) {
             return 7;
         }
     }
+    // Exercise NULL-pointer C ABI bounds and mlock KV store slot cap under ASan/UBSan
+    if (run_shatter_engine_to(nullptr, seed_shards.c_str(), key.c_str(), "") >= 0 ||
+        run_shatter_engine_to(seed_in.c_str(), nullptr, key.c_str(), "") >= 0 ||
+        unshatter_engine(nullptr, out_file.c_str(), key.c_str(), "") >= 0 ||
+        unshatter_engine(seed_shards.c_str(), nullptr, key.c_str(), "") >= 0) {
+        std::fprintf(stderr, "NULL C ABI pointer check failed\n");
+        return 10;
+    }
     const unsigned char secret[] = "top-secret-mlocked-material";
     std::vector<unsigned char> outbuf(sizeof(secret));
     if (ansx_kv_store("fuzz_slot", secret, sizeof(secret)) < 0 ||
@@ -217,6 +225,18 @@ int main(int argc, char** argv) {
         std::fprintf(stderr, "mlock KV wipe failed\n");
         return 9;
     }
+    for (int i = 0; i < 64; i++) {
+        std::string sname = "cap_" + std::to_string(i);
+        if (ansx_kv_store(sname.c_str(), secret, sizeof(secret)) < 0) {
+            std::fprintf(stderr, "mlock KV store failed below cap at %d\n", i);
+            return 11;
+        }
+    }
+    if (ansx_kv_store("cap_overflow", secret, sizeof(secret)) >= 0) {
+        std::fprintf(stderr, "mlock KV store exceeded 64-slot cap!\n");
+        return 12;
+    }
+    ansx_kv_wipe_all();
 
     fs::remove_all(root);
     std::printf("FUZZ PASS: %d adversarial iterations (%d rejected cleanly), 0 ASan/UBSan errors.\n",

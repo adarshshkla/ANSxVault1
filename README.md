@@ -1,4 +1,4 @@
-# A.N.Sx Vault
+# ENTANGLE
 
 **Send files that only the right person can open.** Your file is encrypted on your computer, split into
 12 pieces (any 8 rebuild it), stored across your own cloud accounts, and delivered through a relay that
@@ -19,7 +19,7 @@ can never read it. The receiver decides whether to accept, and can check that th
 |---|---|
 | **Protect** | Drag a file in. It is compressed, encrypted (AES-256-GCM), split with Reed-Solomon (12 pieces, any 8 rebuild it) and stored in your cloud buckets. |
 | **Send** | Three steps: choose file, choose person, review. Only the receiver's key can open it. Interrupted uploads pick up where they stopped. |
-| **Receive** | New files appear in your inbox with the sender's key status. Nothing opens until you accept. Downloads resume, are hash-checked, and land in `Downloads/A.N.Sx Vault`. |
+| **Receive** | New files appear in your inbox with the sender's key status. Nothing opens until you accept. Downloads resume, are hash-checked, and land in `Downloads/ENTANGLE`. |
 | **Trust** | People are identified by a key fingerprint. Compare it by phone once and the app warns you if a key ever changes. |
 | **Unlock** | An NFC card (Arduino + PN532) or a passphrase. Keys are encrypted at rest and locked automatically when idle. |
 | **Everywhere** | Written to run on Windows, macOS and Linux (developed and tested on macOS). Dark and light themes. |
