@@ -151,13 +151,13 @@
           <td><span class="badge ok">GREEN · 0 ALERT</span></td>
           <td><strong>GitHub CodeQL (C++17 Native Engine)</strong><div class="sub">Live GitHub Code Scanning</div></td>
           <td class="detail"><strong>Workflow GREEN · 0 open alerts</strong> across the native C++17 shatter &amp; crypto engine. <a href="https://github.com/adarshshkla/ANSxVault1/security/code-scanning" target="_blank" style="color:var(--accent)">Open Security tab ↗</a></td>
-          <td class="num mono">commit 46e43d5</td>
+          <td class="num mono">Run #52245221681</td>
         </tr>
         <tr>
-          <td><span class="badge ok">GREEN · 6 INFO</span></td>
+          <td><span class="badge ok">GREEN · 0 ALERT</span></td>
           <td><strong>GitHub CodeQL (Python)</strong><div class="sub">Live GitHub Code Scanning</div></td>
-          <td class="detail"><strong>Workflow GREEN.</strong> Fixed <code>py/insecure-protocol</code> + both URL-substring warnings (9 → 6). Remaining 6 are <code>py/path-injection</code> taint notices in <code>relay/server.py</code> (already strictly gated by <code>re.fullmatch(r"[0-9a-f]{16,64}")</code> + <code>os.path.commonpath</code>). <a href="https://github.com/adarshshkla/ANSxVault1/security/code-scanning" target="_blank" style="color:var(--accent)">Open Security tab ↗</a></td>
-          <td class="num mono">commit 46e43d5</td>
+          <td class="detail"><strong>Workflow GREEN · 0 open alerts.</strong> Fixed <code>py/insecure-protocol</code>, both URL-substring warnings, and all 6 <code>py/path-injection</code> alerts (hardened <code>blob_path()</code> with <code>re.fullmatch</code> + <code>normpath(realpath(...))</code> + <code>startswith(base + os.sep)</code>). <a href="https://github.com/adarshshkla/ANSxVault1/security/code-scanning" target="_blank" style="color:var(--accent)">Open Security tab ↗</a></td>
+          <td class="num mono">Run #52245221681</td>
         </tr>
         <tr>
           <td><span class="badge ok">GREEN</span></td>
