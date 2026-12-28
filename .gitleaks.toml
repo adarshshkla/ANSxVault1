@@ -3,9 +3,8 @@ title = "ENTANGLE Gitleaks Configuration"
 [extend]
 useDefault = true
 
-[[allowlists]]
+[allowlist]
 description = "Verified non-secret false positives (SHA-256 manifest, deterministic fuzz key, redaction unit tests)"
-condition = "AND"
 regexTarget = "line"
 paths = [
   '''^docs/verification_snapshot\.json$''',
