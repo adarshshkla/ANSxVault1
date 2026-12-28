@@ -4,7 +4,8 @@
 [![Scorecard Workflow](https://github.com/adarshshkla/ANSxVault1/actions/workflows/scorecard.yml/badge.svg)](https://github.com/adarshshkla/ANSxVault1/actions/workflows/scorecard.yml)
 [![Mozilla HTTP Observatory](https://img.shields.io/badge/Mozilla_Observatory-A%2B_(135%2F100)-22c55e)](https://developer.mozilla.org/en-US/observatory/analyze?host=entangle-edge-inbox.adarshshkla.workers.dev)
 [![Qualys SSL Labs](https://img.shields.io/badge/SSL_Labs-B_(workers.dev)-f59e0b)](https://www.ssllabs.com/ssltest/analyze.html?d=entangle-edge-inbox.adarshshkla.workers.dev)
-[![GitHub CodeQL](https://img.shields.io/badge/CodeQL_Python_%26_C%2B%2B-0_alerts-22c55e)](https://github.com/adarshshkla/ANSxVault1/security/code-scanning)
+[![GitHub CodeQL](https://github.com/adarshshkla/ANSxVault1/actions/workflows/codeql.yml/badge.svg)](https://github.com/adarshshkla/ANSxVault1/security/code-scanning)
+[![Third-Party Audits](https://github.com/adarshshkla/ANSxVault1/actions/workflows/third-party-audits.yml/badge.svg)](https://github.com/adarshshkla/ANSxVault1/actions/workflows/third-party-audits.yml)
 
 **Send files that only the right person can open.** Your file is encrypted on your computer, split into
 12 pieces (any 8 rebuild it), stored across your own cloud accounts, and delivered through a relay that
