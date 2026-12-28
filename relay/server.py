@@ -380,7 +380,13 @@ def create_app(cfg: Optional[Config] = None) -> FastAPI:
         return next_seq, entry_hash
 
     def blob_path(tid: str, ext: str = "bin") -> str:
-        return os.path.join(cfg.data_dir, "blobs", f"{tid}.{ext}")
+        if ext not in ("bin", "part") or not re.fullmatch(r"[0-9a-f]{16,64}", tid):
+            raise HTTPException(400, "Invalid transfer ID.")
+        base = os.path.realpath(os.path.join(cfg.data_dir, "blobs"))
+        full = os.path.realpath(os.path.join(base, f"{tid}.{ext}"))
+        if os.path.commonpath([base, full]) != base:
+            raise HTTPException(400, "Invalid blob path.")
+        return full
 
     def rm_blob(tid: str) -> None:
         for ext in ("bin", "part"):

@@ -32,9 +32,10 @@ def lib_name() -> str:
 
 
 def _pkg_config(*args: str) -> list[str]:
-    if not shutil.which("pkg-config"):
+    tool = next((t for t in ("pkg-config", "pkgconf", "x86_64-w64-mingw32-pkg-config") if shutil.which(t)), None)
+    if not tool:
         return []
-    r = subprocess.run(["pkg-config", *args, "openssl", "zlib"], capture_output=True, text=True)
+    r = subprocess.run([tool, *args, "openssl", "zlib"], capture_output=True, text=True)
     return r.stdout.split() if r.returncode == 0 else []
 
 

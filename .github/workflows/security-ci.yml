@@ -205,7 +205,7 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y build-essential libssl-dev zlib1g-dev pkg-config
 
-      - uses: github/codeql-action/init@v3
+      - uses: github/codeql-action/init@v4
         with:
           languages: ${{ matrix.language }}
 
@@ -214,7 +214,7 @@ jobs:
         run: python3 build_engine.py
 
       - name: Perform CodeQL Analysis (save SARIF artifact)
-        uses: github/codeql-action/analyze@v3
+        uses: github/codeql-action/analyze@v4
         with:
           category: "/language:${{ matrix.language }}"
           upload: false
@@ -231,7 +231,7 @@ jobs:
 
       - name: Upload CodeQL SARIF to Code Scanning (public repos / GHAS)
         if: github.event.repository.visibility == 'public'
-        uses: github/codeql-action/upload-sarif@v3
+        uses: github/codeql-action/upload-sarif@v4
         with:
           sarif_file: sarif-results
           category: "/language:${{ matrix.language }}"

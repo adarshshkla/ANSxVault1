@@ -22,10 +22,12 @@ AUTO_LOCK_CHOICES = [("Never", 0), ("After 5 minutes", 5), ("After 10 minutes", 
 
 def _provider(target: dict) -> tuple[str, str]:
     """(provider name, badge colour) from a storage account's endpoint, so the mix of companies shows at a glance."""
-    end = (target.get("endpoint_url") or "").lower()
-    if "r2.cloudflarestorage.com" in end:
+    from urllib.parse import urlparse
+    end = (target.get("endpoint_url") or "").strip().lower()
+    host = (urlparse(end).hostname or "") if end else ""
+    if host == "r2.cloudflarestorage.com" or host.endswith(".r2.cloudflarestorage.com"):
         return "Cloudflare R2", "warning"
-    if "backblazeb2" in end:
+    if host == "backblazeb2.com" or host.endswith(".backblazeb2.com"):
         return "Backblaze B2", "danger"
     return ("Amazon S3", "info") if not end else ("S3-compatible", "primary")
 

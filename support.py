@@ -115,9 +115,13 @@ def _facts(app_version: str) -> list[tuple[str, str]]:
         import cloud_dispatcher
         targets = cloud_dispatcher.load_targets()
         def provider(t: dict) -> str:
-            end = (t.get("endpoint_url") or "").lower()
-            return ("Cloudflare R2" if "r2.cloudflarestorage.com" in end else "Backblaze B2" if "backblazeb2" in end
-                    else "Amazon S3" if not end else "S3-compatible")
+            end = (t.get("endpoint_url") or "").strip().lower()
+            host = (urlparse(end).hostname or "") if end else ""
+            if host == "r2.cloudflarestorage.com" or host.endswith(".r2.cloudflarestorage.com"):
+                return "Cloudflare R2"
+            if host == "backblazeb2.com" or host.endswith(".backblazeb2.com"):
+                return "Backblaze B2"
+            return "Amazon S3" if not end else "S3-compatible"
         providers = sorted({provider(t) for t in targets})
         facts.append(("Cloud storage", f"{len(targets)} account(s)" + (f": {', '.join(providers)}" if providers else "")))
     except Exception:

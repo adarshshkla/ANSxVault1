@@ -207,6 +207,7 @@ def probe_public(url: str) -> bool:
         if not ip:
             return False
         ctx = ssl.create_default_context()
+        ctx.minimum_version = ssl.TLSVersion.TLSv1_2
         with socket.create_connection((ip, 443), timeout=8) as sock:
             with ctx.wrap_socket(sock, server_hostname=host) as tls:
                 conn = http.client.HTTPSConnection(host, context=ctx)
