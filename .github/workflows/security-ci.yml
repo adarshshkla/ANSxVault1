@@ -28,7 +28,6 @@ jobs:
 
       - name: Install dependencies (hash-verified)
         run: |
-          python3 -m pip install --upgrade pip
           pip install --require-hashes --no-deps -r requirements.lock
           pip install -r requirements-dev.txt bandit pip-audit
 
@@ -71,7 +70,6 @@ jobs:
 
       - name: Install dependencies (hash-verified)
         run: |
-          python3 -m pip install --upgrade pip
           pip install --require-hashes --no-deps -r requirements.lock
           pip install -r requirements-dev.txt bandit pip-audit
 

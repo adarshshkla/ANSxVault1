@@ -1,4 +1,4 @@
 -r requirements.txt
 -r relay/requirements.txt
-pytest>=8
+pytest>=9.0.3
 pyflakes

@@ -1,4 +1,4 @@
-FROM python:3.12-slim-trixie AS builder
+FROM python:3.12-slim-trixie@sha256:df5f432ededef71dda688441d1e57f631b2427541ac6cce5cf65da41745d3f76 AS builder
 WORKDIR /build
 RUN apt-get update && apt-get install -y --no-install-recommends g++ libssl-dev zlib1g-dev \
     && rm -rf /var/lib/apt/lists/*
@@ -7,7 +7,7 @@ RUN c++ -std=c++17 -O2 -fPIC -fstack-protector-strong -D_FORTIFY_SOURCE=2 -Wl,-z
     -shared /build/shatter_engine.cpp -o /build/libshatter.so -lcrypto -lz \
     && (cd /build && sha256sum libshatter.so > /build/libshatter.so.sha256)
 
-FROM python:3.12-slim-trixie
+FROM python:3.12-slim-trixie@sha256:df5f432ededef71dda688441d1e57f631b2427541ac6cce5cf65da41745d3f76
 WORKDIR /app
 RUN apt-get update && apt-get install -y --no-install-recommends libssl3t64 zlib1g \
     && rm -rf /var/lib/apt/lists/*
