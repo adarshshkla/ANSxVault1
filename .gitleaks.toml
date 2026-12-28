@@ -1,0 +1,20 @@
+title = "ENTANGLE Gitleaks Configuration"
+
+[extend]
+useDefault = true
+
+[[allowlists]]
+description = "Verified non-secret false positives (SHA-256 manifest, deterministic fuzz key, redaction unit tests)"
+condition = "AND"
+paths = [
+  '''^docs/verification_snapshot\.json$''',
+  '''^fuzz_unshatter\.cpp$''',
+  '''^tests/test_support\.py$''',
+  '''^tests/test_security_fixes\.py$''',
+]
+regexes = [
+  '''e73982ac785b35e090dde5fa94cc13e8590080da4a27c41fe08b556e15792b77''',
+  '''fuzz-test-key-0123456789abcdef0123456789abcdef''',
+  '''delivery_token=REDACTED''',
+  '''BEGIN PRIVATE KEY-----\\nMIIEvQIBADANBgkqhkiG9w0BAQEFAASCBKcwggSjAgEAAoIBAQC7''',
+]
