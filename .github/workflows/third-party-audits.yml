@@ -1,0 +1,77 @@
+name: Third-Party Audits (Gitleaks, Trivy, Cppcheck)
+
+on:
+  push:
+    branches: [main, master]
+  pull_request:
+    branches: [main, master]
+  schedule:
+    - cron: "45 3 * * 1"
+
+permissions: {}
+
+jobs:
+  gitleaks-secrets:
+    name: Gitleaks Secret Scan
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          fetch-depth: 1
+      - name: Run Gitleaks on repository HEAD
+        uses: gitleaks/gitleaks-action@e0c47f4f8be36e29cdc102c57e68cb5cbf0e8d1e # v3.0.0
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GITLEAKS_ENABLE_SUMMARY: "true"
+
+  trivy-container-config:
+    name: Aqua Trivy (Dockerfile & Config Audit)
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - name: Run Trivy misconfiguration scan (HIGH/CRITICAL)
+        uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25 # v0.36.0
+        with:
+          scan-type: "config"
+          scan-ref: "relay/"
+          severity: "HIGH,CRITICAL"
+          exit-code: "1"
+          format: "table"
+      - name: Run Trivy Edge Worker check (HIGH/CRITICAL)
+        uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25 # v0.36.0
+        with:
+          scan-type: "fs"
+          scan-ref: "edge_inbox/"
+          scanners: "vuln,secret,misconfig"
+          severity: "HIGH,CRITICAL"
+          exit-code: "1"
+          format: "table"
+
+  cppcheck-firmware-and-engine:
+    name: Cppcheck (ESP32 NFC Firmware & C++17 Engine)
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - name: Install Cppcheck
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends cppcheck
+      - name: Audit ESP32 + RC522 NFC firmware
+        run: |
+          cppcheck --version
+          cppcheck --language=c++ --std=c++17 --enable=warning,performance,portability \
+            --suppress=missingIncludeSystem --inline-suppr \
+            --error-exitcode=1 \
+            arduino_nfc_rc522/arduino_nfc_rc522.ino
+      - name: Audit native C++17 shatter & crypto engine
+        run: |
+          cppcheck --language=c++ --std=c++17 --enable=warning,performance,portability \
+            --suppress=missingIncludeSystem --inline-suppr \
+            --error-exitcode=1 \
+            shatter_engine.cpp
